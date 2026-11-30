@@ -42,6 +42,8 @@ from limits.strategies import MovingWindowRateLimiter
 from security import (normalize_plan, is_paid, normalize_email, email_hash, parse_uuid,
                       client_ip, safe_fetch, is_http_url)
 from supplier_engine import SUPPLIER_PUBLIC_COLUMNS, public_supplier
+from journey import build_router, log_event
+app.include_router(build_router(supabase, verify_api_key))
 
 
 load_dotenv()
