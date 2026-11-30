@@ -172,7 +172,10 @@ def scheduled_autopilot():
 # Prefer a Render Cron Job running `python autopilot.py`; set RUN_SCHEDULER=true only on ONE instance.
 if os.getenv("RUN_SCHEDULER", "false") == "true":
     scheduler = BackgroundScheduler()
-    scheduler.add_job(scheduled_autopilot, 'cron', hour=9, minute=0)
+    scheduler.add_job(scheduled_autopilot, 'cron', hour=9, minute=0,
+                  misfire_grace_time=3600, coalesce=True)
+    scheduler.add_job(scheduled_autopilot, 'cron', hour=15, minute=0,
+                  misfire_grace_time=3600, coalesce=True)
     scheduler.start()
     print("Autopilot scheduler started — runs daily at 9AM UTC")
 
