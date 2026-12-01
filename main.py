@@ -23,7 +23,7 @@ from db_paging import fetch_all, count_exact
 from fastapi.middleware.cors import CORSMiddleware
 from apscheduler.schedulers.background import BackgroundScheduler
 from openai import AsyncOpenAI
-from supabase import create_client, Client
+from supabase import create_client, Client, ClientOptions
 from dotenv import load_dotenv
 from typing import Optional
 import hmac
@@ -65,7 +65,17 @@ class GenerateListingRequest(BaseModel):
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+supabase: Client = create_client(
+    SUPABASE_URL,
+    SUPABASE_KEY,
+    options=ClientOptions(
+        httpx_client=httpx.Client(
+            http2=False,
+            timeout=httpx.Timeout(30.0),
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
+        )
+    ),
+)
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("tikprofitpro")
