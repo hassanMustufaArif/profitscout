@@ -1,0 +1,75 @@
+# Weekly "creators selling this product" fetch (Creators v2).
+# Runs every Monday 03:00 UTC (08:00 Pakistan time) and by hand: GitHub > Actions > Creators > Run workflow.
+# It does nothing until the repo VARIABLE CREATORS_V2_ENABLED is 'true'
+# (Settings > Secrets and variables > Actions > Variables).
+# Repo secrets needed: APIFY_TOKEN, SUPABASE_URL, SUPABASE_KEY (service_role).
+# Spend is capped by --budget (Apify maxTotalChargeUsd). The default $1.00/week stays inside Apify's free $5/month.
+name: Creators
+run-name: Creators (${{ inputs.limit || '25' }} products, cap $${{ inputs.budget || '1.00' }})
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Products this run (newest hot products without fresh creators)"
+        default: "25"
+      creators_per_product:
+        description: "Creators kept per product"
+        default: "10"
+      budget:
+        description: "Hard Apify spend cap in USD"
+        default: "1.00"
+      product_ids:
+        description: "Optional: comma-separated TikTok product ids (skips the automatic pick)"
+        default: ""
+      mode:
+        description: "write = save to Supabase, csv-only = files only (download from the run page)"
+        type: choice
+        options: [write, csv-only]
+        default: write
+
+permissions:
+  contents: read
+
+concurrency:
+  group: creators
+  cancel-in-progress: false
+
+jobs:
+  creators:
+    if: ${{ vars.CREATORS_V2_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install "httpx==0.28.1" "supabase==2.28.0"
+      - name: Fetch creators
+        env:
+          IN_LIMIT: ${{ inputs.limit || '25' }}
+          IN_PER: ${{ inputs.creators_per_product || '10' }}
+          IN_BUDGET: ${{ inputs.budget || '1.00' }}
+          IN_IDS: ${{ inputs.product_ids || '' }}
+          IN_MODE: ${{ inputs.mode || 'write' }}
+        run: |
+          args=(--limit "$IN_LIMIT" --creators-per-product "$IN_PER" --budget "$IN_BUDGET" --out creators_out/run)
+          if [ -n "$IN_IDS" ]; then args+=(--product-ids "$IN_IDS"); fi
+          if [ "$IN_MODE" = "csv-only" ]; then args+=(--csv-only); else args+=(--write); fi
+          python scripts/fetch_product_creators.py "${args[@]}"
+      - name: Keep the files for 7 days
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: creators-${{ github.run_id }}
+          path: creators_out/run/product_creators.csv
+          retention-days: 7
+          if-no-files-found: ignore

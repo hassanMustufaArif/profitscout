@@ -42,6 +42,7 @@ from limits.strategies import MovingWindowRateLimiter
 from security import (normalize_plan, is_paid, normalize_email, email_hash, parse_uuid,
                       client_ip, safe_fetch, is_http_url)
 from supplier_engine import SUPPLIER_PUBLIC_COLUMNS, public_supplier
+import creators_v2 as cv2
 
 
 load_dotenv()
@@ -410,9 +411,14 @@ def free_top_creators() -> list:
         supabase.table("creators").select("*")
         .order("gmv_total", desc=True, nullsfirst=False).order("tiktok_handle")
         .limit(FREE_PRODUCT_LIMIT).execute().data))
+    blur = cv2.free_blur_enabled()
     for r in rows:                      # contact details are a paid feature
-        r.pop("contact_email", None)
+        email = r.pop("contact_email", None)
         r["contact_locked"] = True
+        if blur:                        # "j***@gmail.com": proves a contact exists, hides it
+            email = email if email and email != "null" else None
+            r["has_email"] = bool(email)
+            r["email_masked"] = cv2.mask_email(email)
     return rows
 
 
@@ -464,9 +470,9 @@ def get_products(
     plan = get_user_plan(request)
     try:
         if not is_paid(plan):
-            rows = free_top_products()
+            rows, extra = free_list_view(free_top_products(), request)
             return {"success": True, "count": len(rows), "offset": 0, "limit": FREE_PRODUCT_LIMIT,
-                    "plan": plan, "products": rows}
+                    "plan": plan, "products": rows, **extra}
 
         def load():
             query = (
@@ -518,8 +524,12 @@ def get_product(product_id: str, request: Request, api_key: str = Security(verif
         raise HTTPException(status_code=404, detail="Product not found")
     plan = get_user_plan(request)
     try:
+        unlocked_here = False
         if not is_paid(plan) and pid not in free_top_product_ids():
-            raise HTTPException(status_code=403, detail=UPGRADE_MESSAGE)
+            # A product this user bought a one-time unlock for stays open (flags on only).
+            unlocked_here = bool(user_unlocks(credits_v2.user_from_request(request)).get(pid))
+            if not unlocked_here:
+                raise HTTPException(status_code=403, detail=UPGRADE_MESSAGE)
         rows = (
             supabase.table("tiktok_products")
             .select("*")
@@ -531,9 +541,14 @@ def get_product(product_id: str, request: Request, api_key: str = Security(verif
         if not rows:
             raise HTTPException(status_code=404, detail="Product not found")
         # Suppliers are NOT returned here: they cost a credit via /products/{id}/suppliers/{platform}.
+        product = present_product(rows[0])
+        if not is_paid(plan) and cv2.free_blur_enabled() and not unlocked_here:
+            top_ids = [str(p.get("id")) for p in free_top_products()][:cv2.FREE_GMV_VISIBLE]
+            if pid not in top_ids and not user_unlocks(credits_v2.user_from_request(request)).get(pid):
+                product = cv2.blur_product(product)
         return {
             "success": True,
-            "product": present_product(rows[0])
+            "product": product
         }
 
     except HTTPException:
@@ -575,7 +590,8 @@ def get_products_by_tier(
         if not is_paid(plan):
             # Still only the fixed top 10, but only the ones really in this tier (was: the whole
             # top 10 returned under every tier label, e.g. score-70 rows as "hot 80-100").
-            rows = [r for r in free_top_products()
+            # Blur first (top 3 by the list's own order), then keep this tier's rows.
+            rows = [r for r in free_list_view(free_top_products(), request)[0]
                     if min_score <= float(r.get("virality_score") or 0) < upper]
         else:
             rows = _cached(("tier", tier, limit, offset), lambda: present_products(
@@ -788,8 +804,8 @@ def search_products(
         if not is_paid(plan):
             # Free / signed-out: the same fixed top 10 as /products. q is ignored on purpose:
             # searching would let anyone page through the paid catalogue 10 rows at a time.
-            rows = free_top_products()
-            return {"success": True, "query": q, "count": len(rows), "plan": plan, "products": rows}
+            rows, extra = free_list_view(free_top_products(), request)
+            return {"success": True, "query": q, "count": len(rows), "plan": plan, "products": rows, **extra}
 
         result = (
             _order_products(
@@ -1360,6 +1376,9 @@ def _process_webhook(payload: dict) -> dict:
     if event_name == "order_created":
         return _process_order_created(meta, data, attrs, email, user_id)
 
+    if event_name == "order_refunded":
+        return _process_unlock_refund(data, attrs)      # only acts on unlock orders; others ignored as before
+
     if not event_name.startswith("subscription_"):
         return {"status": "ok"}
 
@@ -1395,6 +1414,10 @@ def _process_order_created(meta: dict, data: dict, attrs: dict, email: str, user
     item = attrs.get("first_order_item") or {}
     if not isinstance(item, dict):
         item = {}
+    # One-time "Unlock product" variant (LS_UNLOCK_VARIANT_ID): its own table, never plan or credits.
+    # With LS_UNLOCK_VARIANT_ID unset this never matches, so behaviour is unchanged.
+    if cv2.is_unlock_item(item.get("variant_id"), item.get("product_id")):
+        return _process_unlock_order(meta, data, attrs, email, user_id)
     plan = _plan_for_ids(item.get("variant_id"), item.get("product_id"))
     if plan is None:
         logger.warning("Webhook order_created: unknown variant %s / product %s (test_mode=%s); ignored",
@@ -1941,6 +1964,10 @@ def get_catalogue_shops(
             free_ids = free_top_product_ids()
             page = [dict(s, top_products=[p for p in s["top_products"] if str(p["id"]) in free_ids])
                     for s in shops[:FREE_PRODUCT_LIMIT]]
+            if cv2.free_blur_enabled():   # same top-3 GMV rule as the product list
+                top3 = {str(p.get("id")) for p in free_top_products()[:cv2.FREE_GMV_VISIBLE]}
+                page = [dict(s, top_products=[p if str(p["id"]) in top3 else dict(p, revenue_window=None, gmv_locked=True)
+                                              for p in s["top_products"]]) for s in page]
             return {"shops": page, "total": len(page), "limit": FREE_PRODUCT_LIMIT, "offset": 0, "plan": plan,
                     "catalogue_revenue": data["catalogue_revenue"], "source": "catalogue"}
         return {"shops": shops[offset:offset + limit], "total": len(shops), "limit": limit, "offset": offset,
@@ -1964,7 +1991,17 @@ def get_creators(
     try:
         if not is_paid(plan):
             # Fixed top 10: creator_type / sort_by / offset are ignored for unpaid callers.
-            return {"creators": free_top_creators(), "plan": plan}
+            rows = free_top_creators()
+            if not cv2.free_blur_enabled():
+                return {"creators": rows, "plan": plan}
+            try:
+                total = _cached("creators-total", lambda: count_exact(
+                    lambda: supabase.table("creators").select("id", count="exact")), LIST_CACHE_SECONDS)
+            except Exception:
+                logger.warning("creators count failed; total not shown")
+                total = None
+            return {"creators": rows, "plan": plan, "total_available": total,
+                    "with_email_shown": sum(1 for r in rows if r.get("has_email"))}
         order_col = sort_by if sort_by in ("gmv_total", "followers", "engagement_rate", "video_gmv", "live_gmv") else "gmv_total"
         query = supabase.table("creators").select("*")
         if creator_type:
@@ -2923,3 +2960,410 @@ def admin_sourcing_runs(request: Request, user=Depends(resolve_user), api_key: s
              "created_at": x["created_at"], "updated_at": x["updated_at"], "url": x["html_url"],
              "title": x.get("display_title")} for x in r.json().get("workflow_runs", [])]
     return {"runs": runs}
+
+
+# ==============================================================================
+# CREATORS V2 + FREE BLUR + ONE-TIME UNLOCK (2026-12-02)
+# Flags (all off = the app behaves exactly as before):
+#   CREATORS_V2_ENABLED  GET /products/{id}/creators
+#   FREE_BLUR_ENABLED    Free list GMV only on the top 3, supplier teaser, unlock checkout
+#   LS_UNLOCK_VARIANT_ID Lemon Squeezy one-time variant; UNLOCK_PRICE_LABEL / UNLOCK_PACK_SIZE / UNLOCK_KIND
+# Every lock is applied here, on the server. The credit system and sourcing are not touched: a paid unlock
+# lives in product_unlocks and serves suppliers through verified_suppliers() (read only), never credits.
+# ==============================================================================
+TIKTOK_FIND_CREATORS_URL = os.getenv("TIKTOK_FIND_CREATORS_URL",
+                                     "https://affiliate-us.tiktok.com/connection/creator?shop_region=US")
+UNLOCK_REDIRECT_URL = os.getenv("UNLOCK_REDIRECT_URL", "https://tikprofitpro.shop/products?unlock=success")
+PRODUCT_COLUMNS_FOR_GATES = "id, tiktok_product_id, product_name, category, tiktok_price, is_active"
+
+
+def _unlocks_enabled() -> bool:
+    return cv2.free_blur_enabled() or cv2.creators_v2_enabled()
+
+
+def user_unlocks(user) -> dict:
+    """{product uuid: {kinds}} for this user's paid unlocks, plus '' -> count of unused pack reveals.
+    Empty when signed out, when the features are off, or when the table is missing (fail closed)."""
+    if user is None or not _unlocks_enabled():
+        return {}
+    try:
+        rows = (supabase.table("product_unlocks").select("product_id, kind, revoked_at")
+                .eq("user_id", user.id).execute().data or [])
+    except Exception:
+        logger.exception("product_unlocks read failed (run migration 20261202_creators_v2.sql)")
+        return {}
+    out: dict = {}
+    spare = 0
+    for r in rows:
+        if r.get("revoked_at"):
+            continue
+        if not r.get("product_id"):
+            spare += 1
+            continue
+        out.setdefault(str(r["product_id"]), set()).add(r.get("kind") or "all")
+    out[""] = spare
+    return out
+
+
+def _unlocked_for(unlocks: dict, pid: str, need: str) -> bool:
+    return any(cv2.kind_covers(k, need) for k in unlocks.get(str(pid), set()))
+
+
+def _free_total_available() -> Optional[int]:
+    try:
+        return int(_cached("stats", _load_stats, LIST_CACHE_SECONDS)["stats"]["total_products"])
+    except Exception:
+        return None
+
+
+def free_list_view(rows: list, request: Request) -> tuple[list, dict]:
+    """Free list rows + extra response fields. Blur off: rows unchanged and no extra fields."""
+    if not cv2.free_blur_enabled():
+        return rows, {}
+    user = credits_v2.user_from_request(request)
+    unlocks = user_unlocks(user)
+    unlocked_ids = {pid for pid, kinds in unlocks.items() if pid and kinds}
+    out = cv2.blur_list(rows, cv2.FREE_GMV_VISIBLE, unlocked_ids)
+    return out, {"gmv_visible": cv2.FREE_GMV_VISIBLE, "total_available": _free_total_available(),
+                 "free_blur": True}
+
+
+def _gate_product(pid: str, request: Request):
+    """(product row, user, plan, unlocks, full_creators, full_suppliers). 404 / 403 like /products/{id}."""
+    rows = (supabase.table("tiktok_products").select(PRODUCT_COLUMNS_FOR_GATES)
+            .eq("id", pid).limit(1).execute().data)
+    if not rows or rows[0].get("is_active") is False:
+        raise HTTPException(status_code=404, detail="Product not found")
+    user = credits_v2.user_from_request(request)
+    plan = get_user_plan(request)
+    unlocks = user_unlocks(user)
+    paid = is_paid(plan)
+    if not paid and pid not in free_top_product_ids() and not unlocks.get(pid):
+        raise HTTPException(status_code=403, detail={"code": "upgrade_required", "message": UPGRADE_MESSAGE})
+    return (rows[0], user, plan, unlocks, paid or _unlocked_for(unlocks, pid, "creators"),
+            paid or _unlocked_for(unlocks, pid, "suppliers"))
+
+
+def _access_block(paid: bool, unlocks: dict, pid: str, full: bool) -> dict:
+    return {"full": full, "paid_plan": paid, "unlocked": sorted(unlocks.get(pid, set())),
+            "spare_unlocks": int(unlocks.get("", 0) or 0)}
+
+
+def _load_exact_creators(tiktok_pid: str) -> list:
+    if not tiktok_pid:
+        return []
+    links = (supabase.table("product_creators").select("*").eq("tiktok_product_id", str(tiktok_pid))
+             .order("promo_views", desc=True, nullsfirst=False).limit(50).execute().data or [])
+    handles = [str(l["tiktok_handle"]) for l in links if l.get("tiktok_handle")]
+    profiles = {}
+    if handles:
+        for c in (supabase.table("creators").select("tiktok_handle, username, contact_email, profile_url, followers")
+                  .in_("tiktok_handle", handles).execute().data or []):
+            profiles[str(c.get("tiktok_handle"))] = c
+    out = []
+    for l in links:
+        h = str(l.get("tiktok_handle") or "")
+        prof = profiles.get(h, {})
+        email = prof.get("contact_email")
+        out.append({
+            "handle": h, "followers": l.get("followers") if l.get("followers") is not None else prof.get("followers"),
+            "promo_videos": l.get("promo_videos"), "promo_views": l.get("promo_views"),
+            "best_video_url": l.get("best_video_url"), "best_video_views": l.get("best_video_views"),
+            "last_posted": l.get("last_posted"), "earns_commission": l.get("earns_commission"),
+            "email": email if email and email != "null" else None,
+            "profile_url": prof.get("profile_url") or (f"https://www.tiktok.com/@{h}" if h else None),
+            "match": "exact",
+        })
+    out.sort(key=lambda r: -(r.get("promo_views") or 0))
+    return out
+
+
+def _load_similar_creators(product: dict, exclude: set, limit: int = 10) -> list:
+    leaf = cv2.leaf_category(product.get("category"))
+    if not leaf:
+        return []
+    cands = (supabase.table("creators").select("*").ilike("niche", f"%{_like_exact(leaf)}%")
+             .order("gmv_total", desc=True, nullsfirst=False).limit(100).execute().data or [])
+    if not cands:   # some rows only have `category`
+        cands = (supabase.table("creators").select("*").ilike("category", f"%{_like_exact(leaf)}%")
+                 .order("gmv_total", desc=True, nullsfirst=False).limit(100).execute().data or [])
+    out = []
+    for c in cands:
+        h = str(c.get("tiktok_handle") or c.get("username") or "").lstrip("@").lower()
+        if not h or h in exclude or not cv2.in_price_band(c.get("avg_unit_price"), product.get("tiktok_price")):
+            continue
+        email = c.get("contact_email")
+        out.append({"handle": h, "followers": c.get("followers"), "promo_videos": None,
+                     "promo_views": c.get("avg_views"), "best_video_url": None, "best_video_views": None,
+                     "last_posted": None, "earns_commission": None,
+                     "email": email if email and email != "null" else None,
+                     "profile_url": c.get("profile_url") or f"https://www.tiktok.com/@{h}",
+                     "gmv_total": c.get("gmv_total"), "niche": c.get("niche"), "match": "similar"})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _creators_summary_text(total: int, with_email: int) -> str:
+    if not total:
+        return "No creators found for this product yet"
+    return f"{total} creator{'s' if total != 1 else ''} selling this · {with_email} with email"
+
+
+@app.get("/products/{product_id}/creators")
+@limiter.limit(LIST_LIMIT, key_func=ip_key)
+def get_product_creators(product_id: str, request: Request, api_key: str = Security(verify_api_key)):
+    """Creators selling this product (exact, from the weekly Apify job) + similar creators (same category,
+    price band). Free: summary counts, 2 masked teaser rows, the rest locked; email/video link/profile
+    never sent. Pro/admin and buyers of this product's unlock: everything."""
+    if not cv2.creators_v2_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    pid = parse_uuid(product_id)
+    if not pid:
+        raise HTTPException(status_code=404, detail="Product not found")
+    try:
+        product, user, plan, unlocks, full, _ = _gate_product(pid, request)
+        exact = _cached(("pc-exact", pid), lambda: _load_exact_creators(product.get("tiktok_product_id")),
+                        LIST_CACHE_SECONDS)
+        similar = _cached(("pc-similar", pid), lambda: _load_similar_creators(
+            product, {r["handle"] for r in exact}), LIST_CACHE_SECONDS)
+        with_email = sum(1 for r in exact if r.get("email"))
+        sim_email = sum(1 for r in similar if r.get("email"))
+        return {
+            "success": True, "product_id": pid, "locked": not full,
+            "access": _access_block(is_paid(plan), unlocks, pid, full),
+            "unlock": None if full else cv2.unlock_offer(),
+            "summary": {"exact_total": len(exact), "exact_with_email": with_email,
+                        "similar_total": len(similar), "similar_with_email": sim_email,
+                        "text": _creators_summary_text(len(exact), with_email)},
+            "exact": cv2.gate_creators(exact, full),
+            "similar": cv2.gate_creators(similar, full, partial_rows=0 if exact else 2),
+            "find_more": {"url": TIKTOK_FIND_CREATORS_URL, "category_hint": cv2.leaf_category(product.get("category"))},
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        raise server_error("/products/{id}/creators")
+
+
+@app.get("/products/{product_id}/suppliers-teaser")
+@limiter.limit(LIST_LIMIT, key_func=ip_key)
+def get_suppliers_teaser(product_id: str, request: Request, api_key: str = Security(verify_api_key)):
+    """How many suppliers we have per marketplace and a margin RANGE badge ("35–45%"). Never the cost,
+    the supplier name or the link. No credit is used (read only: verified_suppliers)."""
+    if not cv2.free_blur_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    pid = parse_uuid(product_id)
+    if not pid:
+        raise HTTPException(status_code=404, detail="Product not found")
+    try:
+        product, user, plan, unlocks, _, full = _gate_product(pid, request)
+
+        def load():
+            out = []
+            for platform in ("alibaba", "aliexpress"):
+                rows = verified_suppliers(product, platform)
+                margins = [(r.get("_profit") or {}).get("margin_pct") for r in rows]
+                out.append({"platform": platform, "count": len(rows), "margin": cv2.margin_range(margins),
+                            "moq_min": min((r.get("moq") for r in rows if r.get("moq")), default=None)})
+            return out
+
+        platforms = _cached(("sup-teaser", pid), load, LIST_CACHE_SECONDS)
+        total = sum(p["count"] for p in platforms)
+        best = next((p["margin"] for p in platforms if p["margin"]), None)
+        text = (f"Supplier found · margin {best['text']}" if total and best else
+                "Suppliers found" if total else "Suppliers for this product are being prepared")
+        return {"success": True, "product_id": pid, "locked": not full,
+                "access": _access_block(is_paid(plan), unlocks, pid, full),
+                "unlock": None if full else cv2.unlock_offer(),
+                "total": total, "text": text, "platforms": platforms,
+                # paid plans use the normal supplier search (credits); unlock buyers use /unlocked-suppliers
+                "unlocked_suppliers": _unlocked_for(unlocks, pid, "suppliers")}
+    except HTTPException:
+        raise
+    except Exception:
+        raise server_error("/products/{id}/suppliers-teaser")
+
+
+@app.get("/products/{product_id}/unlocked-suppliers/{platform}")
+@limiter.limit(SUPPLIER_LIMIT)
+def get_unlocked_suppliers(product_id: str, platform: str, request: Request, user=Depends(resolve_user),
+                           api_key: str = Security(verify_api_key)):
+    """Suppliers for a product the user bought a one-time unlock for. Separate from the credit flow on
+    purpose: no credit is checked, charged or refunded here (the unlock was paid with money)."""
+    if not _unlocks_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    if platform not in ("alibaba", "aliexpress"):
+        raise HTTPException(status_code=400, detail="Platform must be: alibaba or aliexpress")
+    if not user:
+        raise HTTPException(status_code=401, detail="Sign in to see suppliers")
+    pid = parse_uuid(product_id)
+    if not pid:
+        raise HTTPException(status_code=404, detail="Product not found")
+    if not _unlocked_for(user_unlocks(user), pid, "suppliers"):
+        raise HTTPException(status_code=403, detail={"code": "unlock_required",
+                                                     "message": "Unlock this product to see its suppliers."})
+    rows = (supabase.table("tiktok_products").select("id, tiktok_price").eq("id", pid).limit(1).execute().data)
+    if not rows:
+        raise HTTPException(status_code=404, detail="Product not found")
+    sups = verified_suppliers(rows[0], platform)
+    if not sups:
+        return {"success": False, "status": "not_sourced", "platform": platform, "suppliers": [],
+                "credit_charged": False, "message": f"{platform.title()} suppliers for this product are being prepared. Check back soon."}
+    return {"success": True, "platform": platform, "unlocked": True, "credit_charged": False,
+            "suppliers": [public_supplier(r) for r in sups]}
+
+
+@app.get("/products/{product_id}/access")
+@limiter.limit(POLL_LIMIT)
+def get_product_access(product_id: str, request: Request, user=Depends(resolve_user),
+                       api_key: str = Security(verify_api_key)):
+    """What this user can see on this product; the app polls it after an unlock checkout."""
+    pid = parse_uuid(product_id)
+    if not pid:
+        raise HTTPException(status_code=404, detail="Product not found")
+    plan = get_user_plan(request)
+    unlocks = user_unlocks(user)
+    paid = is_paid(plan)
+    return {"product_id": pid, "paid_plan": paid, "unlocked": sorted(unlocks.get(pid, set())),
+            "spare_unlocks": int(unlocks.get("", 0) or 0),
+            "creators": paid or _unlocked_for(unlocks, pid, "creators"),
+            "suppliers": paid or _unlocked_for(unlocks, pid, "suppliers"),
+            "unlock": None if paid else cv2.unlock_offer()}
+
+
+def _unlock_sig(user_id: str, product_id: str) -> str:
+    key = _checkout_signing_key()
+    if not key:
+        return ""
+    return hmac.new(key, f"tpp-unlock:{user_id}:{product_id}".encode(), hashlib.sha256).hexdigest()[:40]
+
+
+class UnlockCheckoutRequest(BaseModel):
+    product_id: str = ""
+
+
+@app.post("/create-unlock-checkout")
+@limiter.limit(CHECKOUT_LIMIT)
+def create_unlock_checkout(body: UnlockCheckoutRequest, request: Request, user=Depends(resolve_user),
+                           api_key: str = Security(verify_api_key)):
+    """One-time Lemon Squeezy checkout for the unlock variant (price set in Lemon Squeezy; the label the
+    UI shows is UNLOCK_PRICE_LABEL). custom_data carries the signed user id AND a signature over
+    (user id, product id), so a hosted link can't be edited to unlock another product."""
+    if not user:
+        raise HTTPException(status_code=401, detail="Sign in to unlock this product")
+    offer = cv2.unlock_offer()
+    variant_id = cv2.unlock_variant_id()
+    if not offer["available"] or not os.getenv("LEMONSQUEEZY_API_KEY") or not os.getenv("LEMONSQUEEZY_STORE_ID"):
+        logger.error("unlock checkout not configured (variant set=%s, flags on=%s, api key set=%s, store set=%s)",
+                     bool(variant_id), _unlocks_enabled(), bool(os.getenv("LEMONSQUEEZY_API_KEY")),
+                     bool(os.getenv("LEMONSQUEEZY_STORE_ID")))
+        raise HTTPException(status_code=503, detail="Unlocking isn't available right now. Please try again later.")
+    pid = parse_uuid(body.product_id) if body.product_id else None
+    if offer["pack_size"] == 1 and not pid:
+        raise HTTPException(status_code=400, detail="Choose a product to unlock")
+    if pid:
+        rows = supabase.table("tiktok_products").select("id, is_active").eq("id", pid).limit(1).execute().data
+        if not rows or rows[0].get("is_active") is False:
+            raise HTTPException(status_code=404, detail="Product not found")
+        if offer["pack_size"] == 1 and user_unlocks(user).get(pid):
+            return {"success": True, "already_unlocked": True, "checkout_url": None}
+    sep = "&" if "?" in UNLOCK_REDIRECT_URL else "?"
+    redirect = UNLOCK_REDIRECT_URL + (f"{sep}product={pid}" if pid else "")
+    custom = {"user_id": user.id, "email": user.email, "sig": _checkout_sig(user.id), "kind": "unlock",
+              "product_id": pid or "", "unlock_sig": _unlock_sig(user.id, pid or "")}
+    payload = {"data": {"type": "checkouts",
+                        "attributes": {"product_options": {"redirect_url": redirect},
+                                       "checkout_data": {"email": user.email, "custom": custom}},
+                        "relationships": {
+                            "store": {"data": {"type": "stores", "id": str(os.getenv("LEMONSQUEEZY_STORE_ID"))}},
+                            "variant": {"data": {"type": "variants", "id": str(variant_id)}}}}}
+    headers = {"Authorization": f"Bearer {os.getenv('LEMONSQUEEZY_API_KEY')}",
+               "Content-Type": "application/vnd.api+json", "Accept": "application/vnd.api+json"}
+    try:
+        with httpx.Client(timeout=20) as client:
+            response = client.post("https://api.lemonsqueezy.com/v1/checkouts", json=payload, headers=headers)
+    except httpx.HTTPError:
+        logger.exception("LemonSqueezy unlock checkout request failed")
+        raise HTTPException(status_code=502, detail="Checkout creation failed")
+    if response.status_code not in (200, 201):
+        logger.error("LemonSqueezy unlock checkout failed with HTTP %s (variant %s)", response.status_code, variant_id)
+        raise HTTPException(status_code=400, detail="Checkout creation failed")
+    url = (response.json().get("data") or {}).get("attributes", {}).get("url")
+    logger.info("unlock checkout: user=%s product=%s", user.id, pid)
+    return {"success": True, "checkout_url": url, "price_label": offer["price_label"]}
+
+
+@app.post("/products/{product_id}/unlock/claim")
+@limiter.limit(CHECKOUT_LIMIT)
+def claim_unlock(product_id: str, request: Request, user=Depends(resolve_user),
+                 api_key: str = Security(verify_api_key)):
+    """Spend one unused reveal from a pack (UNLOCK_PACK_SIZE > 1) on this product."""
+    if not _unlocks_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    if not user:
+        raise HTTPException(status_code=401, detail="Sign in required")
+    pid = parse_uuid(product_id)
+    if not pid:
+        raise HTTPException(status_code=404, detail="Product not found")
+    prod = supabase.table("tiktok_products").select("id, is_active").eq("id", pid).limit(1).execute().data
+    if not prod or prod[0].get("is_active") is False:
+        raise HTTPException(status_code=404, detail="Product not found")
+    unlocks = user_unlocks(user)
+    if unlocks.get(pid):
+        return {"success": True, "already_unlocked": True, "spare_unlocks": unlocks.get("", 0)}
+    spare = (supabase.table("product_unlocks").select("order_id, slot").eq("user_id", user.id).is_("product_id", "null")
+             .is_("revoked_at", "null").order("paid_at").order("slot").limit(1).execute().data or [])
+    if not spare:
+        raise HTTPException(status_code=402, detail={"code": "no_unlocks", "message": "You have no unlocks left."})
+    # (order_id, slot) is the row's unique key; the product_id IS NULL guard stops a double claim.
+    claimed = (supabase.table("product_unlocks").update({"product_id": pid}).eq("order_id", spare[0]["order_id"])
+               .eq("slot", spare[0]["slot"]).is_("product_id", "null").execute().data)
+    if not claimed:
+        raise HTTPException(status_code=409, detail="That unlock was just used. Try again.")
+    return {"success": True, "product_id": pid, "spare_unlocks": max(0, int(unlocks.get("", 0) or 0) - 1)}
+
+
+def _process_unlock_order(meta: dict, data: dict, attrs: dict, email: str, user_id: Optional[str]) -> dict:
+    """order_created for the unlock variant: record product_unlocks rows (idempotent per order + slot).
+    Never touches users.plan or credits."""
+    if (attrs.get("status") or "").lower() != "paid":
+        logger.info("Webhook unlock order %s status %s; nothing recorded", data.get("id"), attrs.get("status"))
+        return {"status": "ok"}
+    custom = meta.get("custom_data") or {}
+    if not isinstance(custom, dict):
+        custom = {}
+    if not user_id:
+        # Only signed checkouts from /create-unlock-checkout can be attributed to an account.
+        logger.warning("Webhook unlock order %s: no signed user id; not recorded (refund or add it by hand)", data.get("id"))
+        return {"status": "ok"}
+    pid = parse_uuid(custom.get("product_id")) if custom.get("product_id") else None
+    if pid and not hmac.compare_digest(str(custom.get("unlock_sig") or ""), _unlock_sig(user_id, pid)):
+        logger.warning("Webhook unlock order %s: product signature mismatch; not recorded", data.get("id"))
+        return {"status": "ok"}
+    order_id = str(data.get("id") or "")
+    n = cv2.unlock_pack_size()
+    kind = cv2.unlock_kind()
+    now = _now()
+    rows = [{"user_id": user_id, "user_email": email, "product_id": (pid if i == 0 else None), "kind": kind,
+             "paid_at": attrs.get("created_at") or now, "order_id": order_id, "slot": i} for i in range(n)]
+    try:
+        supabase.table("product_unlocks").upsert(rows, on_conflict="order_id,slot").execute()
+    except Exception:
+        logger.exception("Webhook unlock order %s: product_unlocks write failed", order_id)
+        raise WebhookRetry("product_unlocks insert failed")
+    logger.info("unlock: user %s product %s (%s reveal(s), order %s)", user_id, pid, n, order_id)
+    return {"status": "ok", "unlock": True}
+
+
+def _process_unlock_refund(data: dict, attrs: dict) -> dict:
+    """order_refunded for the unlock variant: revoke that order's unlocks. Other refunds: ignored, as before."""
+    item = attrs.get("first_order_item") or {}
+    if not isinstance(item, dict) or not cv2.is_unlock_item(item.get("variant_id"), item.get("product_id")):
+        return {"status": "ok"}
+    try:
+        supabase.table("product_unlocks").update({"revoked_at": _now()}).eq("order_id", str(data.get("id") or "")).execute()
+    except Exception:
+        logger.exception("Webhook unlock refund: revoke failed")
+        raise WebhookRetry("product_unlocks revoke failed")
+    return {"status": "ok", "unlock_revoked": True}
