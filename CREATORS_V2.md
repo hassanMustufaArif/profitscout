@@ -1,6 +1,7 @@
 # Creators v2 + Free blur + one-time unlock
 
 Branch `hark/creators-v2` in both repos (API: profitscout, app: tikprofitpro-v2). Built on 2 Dec 2026.
+It already includes everything on `main` up to 2 Dec 2026 (journey tracking, GROQ_MODEL, the second autopilot run, pricing/login changes), so it merges into `main` with no conflicts.
 **Everything is behind flags. With the flags off, the app behaves exactly as it does today.**
 
 ## What was built
@@ -149,3 +150,4 @@ To switch off: set the flags back to `false` (API and app) and redeploy. The tab
 - **Similar creators** use the old Kalodata creators table (no data date) matched on `niche`/`category`. Rows without a category are never suggested.
 - **Video views:** the research says keep video views visible, so Free sees rounded views. Only the video link is locked.
 - **Legacy `/creators`** for paid users still returns every email with no daily cap (unchanged).
+- **Journey funnel:** a $1 unlock is not a plan upgrade, so it is not logged as `payment_success`. Plan upgrades, checkouts and the app's `upgrade_click` events are logged as on `main` (the new locked-email link in the Creators tab also sends `upgrade_click` from `creator_contact`).
