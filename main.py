@@ -1387,13 +1387,15 @@ def _process_webhook(payload: dict) -> dict:
     event_plan = plan if status in PAID_STATUSES else "free"
     new_plan = (event_plan if applied is None
                 else _effective_plan(email, user_id, event_plan, str(data.get("id") or "")))
-        _set_plan(email, new_plan, new_period=(event_name == "subscription_created" and new_plan != "free"),
+         plan_before = _db_plan(email)
+    _set_plan(email, new_plan, new_period=(event_name == "subscription_created" and new_plan != "free"),
               user_id=user_id)
     logger.info("user %s -> %s (%s, status=%s)", email_hash(email), new_plan, event_name, status)
-    # Journey funnel: log only the first paid subscription. Test-mode payments must not count as revenue.
-    if event_name == "subscription_created" and new_plan != "free":
+    # Journey funnel: log only when the plan really went up. If order_created already upgraded this user,
+    # plan_before equals new_plan here and nothing is logged twice.
+    if _PLAN_RANK.get(new_plan, 0) > _PLAN_RANK.get(plan_before, 0):
         log_event(supabase, "payment_test" if meta.get("test_mode") else "payment_success",
-                  email.lower(), props={"plan": new_plan})
+                  email.lower(), props={"plan": new_plan, "via": event_name})
     return {"status": "ok"}
 
 
@@ -1417,6 +1419,9 @@ def _process_order_created(meta: dict, data: dict, attrs: dict, email: str, user
         return {"status": "ok"}
     _set_plan(email, plan, new_period=True, user_id=user_id)
     logger.info("user %s -> %s (order_created)", email_hash(email), plan)
+    # Journey funnel: the plan really went up, so this is a new paying customer. Test mode is kept apart.
+    log_event(supabase, "payment_test" if meta.get("test_mode") else "payment_success",
+              email.lower(), props={"plan": plan, "via": "order_created"})
     return {"status": "ok"}
 
 
