@@ -1397,7 +1397,7 @@ def _process_webhook(payload: dict) -> dict:
     event_plan = plan if status in PAID_STATUSES else "free"
     new_plan = (event_plan if applied is None
                 else _effective_plan(email, user_id, event_plan, str(data.get("id") or "")))
-         plan_before = _db_plan(email)
+    plan_before = _db_plan(email)
     _set_plan(email, new_plan, new_period=(event_name == "subscription_created" and new_plan != "free"),
               user_id=user_id)
     logger.info("user %s -> %s (%s, status=%s)", email_hash(email), new_plan, event_name, status)
