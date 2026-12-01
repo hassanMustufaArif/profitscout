@@ -27,7 +27,7 @@ GHOST_ADMIN_API_KEY = os.getenv("GHOST_ADMIN_API_KEY")
 GHOST_URL           = os.getenv("GHOST_URL", "https://blog.tikprofitpro.shop")
 UNSPLASH_ACCESS_KEY = os.getenv("UNSPLASH_ACCESS_KEY")
 INDEXNOW_KEY        = os.getenv("INDEXNOW_KEY", "tikprofitpro2026xK9mN3")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_MODEL=openai/gpt-oss-120b
 
 KEYWORDS = [
     "how to find trending products on TikTok Shop USA 2026",
