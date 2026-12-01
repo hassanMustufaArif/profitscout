@@ -43,7 +43,7 @@ from security import (normalize_plan, is_paid, normalize_email, email_hash, pars
                       client_ip, safe_fetch, is_http_url)
 from supplier_engine import SUPPLIER_PUBLIC_COLUMNS, public_supplier
 from journey import build_router, log_event
-app.include_router(build_router(supabase, verify_api_key))
+
 
 
 load_dotenv()
@@ -2928,3 +2928,4 @@ def admin_sourcing_runs(request: Request, user=Depends(resolve_user), api_key: s
              "created_at": x["created_at"], "updated_at": x["updated_at"], "url": x["html_url"],
              "title": x.get("display_title")} for x in r.json().get("workflow_runs", [])]
     return {"runs": runs}
+app.include_router(build_router(supabase, verify_api_key))
