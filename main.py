@@ -1387,9 +1387,13 @@ def _process_webhook(payload: dict) -> dict:
     event_plan = plan if status in PAID_STATUSES else "free"
     new_plan = (event_plan if applied is None
                 else _effective_plan(email, user_id, event_plan, str(data.get("id") or "")))
-    _set_plan(email, new_plan, new_period=(event_name == "subscription_created" and new_plan != "free"),
+        _set_plan(email, new_plan, new_period=(event_name == "subscription_created" and new_plan != "free"),
               user_id=user_id)
     logger.info("user %s -> %s (%s, status=%s)", email_hash(email), new_plan, event_name, status)
+    # Journey funnel: log only the first paid subscription. Test-mode payments must not count as revenue.
+    if event_name == "subscription_created" and new_plan != "free":
+        log_event(supabase, "payment_test" if meta.get("test_mode") else "payment_success",
+                  email.lower(), props={"plan": new_plan})
     return {"status": "ok"}
 
 
@@ -1472,6 +1476,8 @@ def create_checkout(checkout_data: CheckoutRequest, request: Request, user=Depen
         logger.error("checkout: plan %s not configured (variant set=%s, LEMONSQUEEZY_API_KEY set=%s, "
                      "LEMONSQUEEZY_STORE_ID set=%s)", checkout_data.plan, bool(variant_id),
                      bool(os.getenv("LEMONSQUEEZY_API_KEY")), bool(os.getenv("LEMONSQUEEZY_STORE_ID")))
+        log_event(supabase, "checkout_failed", (checkout_data.email or "").lower(),
+                  props={"plan": checkout_data.plan, "reason": "not_configured"})
         raise HTTPException(status_code=503, detail="Checkout is not available right now. Please try again later.")
 
     logger.info("checkout: plan=%s user=%s", checkout_data.plan, user.id)
@@ -1523,6 +1529,8 @@ def create_checkout(checkout_data: CheckoutRequest, request: Request, user=Depen
             )
     except httpx.HTTPError:
         logger.exception("LemonSqueezy checkout request failed")
+        log_event(supabase, "checkout_failed", (checkout_data.email or "").lower(),
+                  props={"plan": checkout_data.plan, "reason": "network"})
         raise HTTPException(status_code=502, detail="Checkout creation failed")
 
     if response.status_code not in (200, 201):
@@ -1534,10 +1542,14 @@ def create_checkout(checkout_data: CheckoutRequest, request: Request, user=Depen
             errs = []
         logger.error("LemonSqueezy checkout failed with HTTP %s (variant %s, store %s): %s",
                      response.status_code, variant_id, os.getenv("LEMONSQUEEZY_STORE_ID"), "; ".join(errs)[:500])
+        log_event(supabase, "checkout_failed", (checkout_data.email or "").lower(),
+                  props={"plan": checkout_data.plan, "status": response.status_code})
         raise HTTPException(status_code=400, detail="Checkout creation failed")
 
     data = response.json()
     checkout_url = data.get("data", {}).get("attributes", {}).get("url")
+    log_event(supabase, "checkout_start", (checkout_data.email or "").lower(),
+              props={"plan": checkout_data.plan})
     return {"success": True, "checkout_url": checkout_url}
 
 # ==============================================================================
