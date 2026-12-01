@@ -26,7 +26,8 @@ GROQ_API_KEY        = os.getenv("GROQ_API_KEY")
 GHOST_ADMIN_API_KEY = os.getenv("GHOST_ADMIN_API_KEY")
 GHOST_URL           = os.getenv("GHOST_URL", "https://blog.tikprofitpro.shop")
 UNSPLASH_ACCESS_KEY = os.getenv("UNSPLASH_ACCESS_KEY")
-INDEXNOW_KEY        = os.getenv("INDEXNOW_KEY", "")
+INDEXNOW_KEY        = os.getenv("INDEXNOW_KEY", "tikprofitpro2026xK9mN3")
+GROQ_MODEL=openai/gpt-oss-120b
 
 KEYWORDS = [
     "how to find trending products on TikTok Shop USA 2026",
@@ -167,14 +168,16 @@ def generate_blog_post(keyword, products):
                     "Content-Type":  "application/json",
                 },
                 json={
-                    "model":       "llama-3.3-70b-versatile",
+                    "model":       GROQ_MODEL,
                     "messages":    [{"role": "user", "content": prompt}],
-                    "max_tokens":  2000,
+                    "max_tokens":  4000,
                     "temperature": 0.7,
                 },
                 timeout=60
             )
             print("  Groq status: " + str(res.status_code))
+            if res.status_code != 200:
+                print("  Groq body: " + res.text[:300])
             if res.status_code == 429:
                 wait = 30 * (attempt + 1)
                 print("  Rate limited - waiting " + str(wait) + "s...")

@@ -23,7 +23,7 @@ from db_paging import fetch_all, count_exact
 from fastapi.middleware.cors import CORSMiddleware
 from apscheduler.schedulers.background import BackgroundScheduler
 from openai import AsyncOpenAI
-from supabase import create_client, Client
+from supabase import create_client, Client, ClientOptions
 from dotenv import load_dotenv
 from typing import Optional
 import hmac
@@ -43,6 +43,8 @@ from security import (normalize_plan, is_paid, normalize_email, email_hash, pars
                       client_ip, safe_fetch, is_http_url)
 from supplier_engine import SUPPLIER_PUBLIC_COLUMNS, public_supplier
 import creators_v2 as cv2
+from journey import build_router, log_event
+
 
 
 load_dotenv()
@@ -64,7 +66,17 @@ class GenerateListingRequest(BaseModel):
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+supabase: Client = create_client(
+    SUPABASE_URL,
+    SUPABASE_KEY,
+    options=ClientOptions(
+        httpx_client=httpx.Client(
+            http2=False,
+            timeout=httpx.Timeout(30.0),
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
+        )
+    ),
+)
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("tikprofitpro")
@@ -173,7 +185,10 @@ def scheduled_autopilot():
 # Prefer a Render Cron Job running `python autopilot.py`; set RUN_SCHEDULER=true only on ONE instance.
 if os.getenv("RUN_SCHEDULER", "false") == "true":
     scheduler = BackgroundScheduler()
-    scheduler.add_job(scheduled_autopilot, 'cron', hour=9, minute=0)
+    scheduler.add_job(scheduled_autopilot, 'cron', hour=9, minute=0,
+                  misfire_grace_time=3600, coalesce=True)
+    scheduler.add_job(scheduled_autopilot, 'cron', hour=15, minute=0,
+                  misfire_grace_time=3600, coalesce=True)
     scheduler.start()
     print("Autopilot scheduler started — runs daily at 9AM UTC")
 
@@ -1401,9 +1416,15 @@ def _process_webhook(payload: dict) -> dict:
     event_plan = plan if status in PAID_STATUSES else "free"
     new_plan = (event_plan if applied is None
                 else _effective_plan(email, user_id, event_plan, str(data.get("id") or "")))
+    plan_before = _db_plan(email)
     _set_plan(email, new_plan, new_period=(event_name == "subscription_created" and new_plan != "free"),
               user_id=user_id)
     logger.info("user %s -> %s (%s, status=%s)", email_hash(email), new_plan, event_name, status)
+    # Journey funnel: log only when the plan really went up. If order_created already upgraded this user,
+    # plan_before equals new_plan here and nothing is logged twice.
+    if _PLAN_RANK.get(new_plan, 0) > _PLAN_RANK.get(plan_before, 0):
+        log_event(supabase, "payment_test" if meta.get("test_mode") else "payment_success",
+                  email.lower(), props={"plan": new_plan, "via": event_name})
     return {"status": "ok"}
 
 
@@ -1431,6 +1452,9 @@ def _process_order_created(meta: dict, data: dict, attrs: dict, email: str, user
         return {"status": "ok"}
     _set_plan(email, plan, new_period=True, user_id=user_id)
     logger.info("user %s -> %s (order_created)", email_hash(email), plan)
+    # Journey funnel: the plan really went up, so this is a new paying customer. Test mode is kept apart.
+    log_event(supabase, "payment_test" if meta.get("test_mode") else "payment_success",
+              email.lower(), props={"plan": plan, "via": "order_created"})
     return {"status": "ok"}
 
 
@@ -1490,6 +1514,8 @@ def create_checkout(checkout_data: CheckoutRequest, request: Request, user=Depen
         logger.error("checkout: plan %s not configured (variant set=%s, LEMONSQUEEZY_API_KEY set=%s, "
                      "LEMONSQUEEZY_STORE_ID set=%s)", checkout_data.plan, bool(variant_id),
                      bool(os.getenv("LEMONSQUEEZY_API_KEY")), bool(os.getenv("LEMONSQUEEZY_STORE_ID")))
+        log_event(supabase, "checkout_failed", (checkout_data.email or "").lower(),
+                  props={"plan": checkout_data.plan, "reason": "not_configured"})
         raise HTTPException(status_code=503, detail="Checkout is not available right now. Please try again later.")
 
     logger.info("checkout: plan=%s user=%s", checkout_data.plan, user.id)
@@ -1541,6 +1567,8 @@ def create_checkout(checkout_data: CheckoutRequest, request: Request, user=Depen
             )
     except httpx.HTTPError:
         logger.exception("LemonSqueezy checkout request failed")
+        log_event(supabase, "checkout_failed", (checkout_data.email or "").lower(),
+                  props={"plan": checkout_data.plan, "reason": "network"})
         raise HTTPException(status_code=502, detail="Checkout creation failed")
 
     if response.status_code not in (200, 201):
@@ -1552,10 +1580,14 @@ def create_checkout(checkout_data: CheckoutRequest, request: Request, user=Depen
             errs = []
         logger.error("LemonSqueezy checkout failed with HTTP %s (variant %s, store %s): %s",
                      response.status_code, variant_id, os.getenv("LEMONSQUEEZY_STORE_ID"), "; ".join(errs)[:500])
+        log_event(supabase, "checkout_failed", (checkout_data.email or "").lower(),
+                  props={"plan": checkout_data.plan, "status": response.status_code})
         raise HTTPException(status_code=400, detail="Checkout creation failed")
 
     data = response.json()
     checkout_url = data.get("data", {}).get("attributes", {}).get("url")
+    log_event(supabase, "checkout_start", (checkout_data.email or "").lower(),
+              props={"plan": checkout_data.plan})
     return {"success": True, "checkout_url": checkout_url}
 
 # ==============================================================================
@@ -3367,3 +3399,6 @@ def _process_unlock_refund(data: dict, attrs: dict) -> dict:
         logger.exception("Webhook unlock refund: revoke failed")
         raise WebhookRetry("product_unlocks revoke failed")
     return {"status": "ok", "unlock_revoked": True}
+
+
+app.include_router(build_router(supabase, verify_api_key))

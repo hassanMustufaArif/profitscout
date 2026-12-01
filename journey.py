@@ -1,0 +1,155 @@
+"""
+Journey tracking + admin endpoints.
+Wire in main.py (after `supabase` and `verify_api_key` exist):
+
+    from journey import build_router, log_event
+    app.include_router(build_router(supabase, verify_api_key))
+
+Env var needed on Render: ADMIN_KEY (long random string, never put it in the frontend bundle).
+"""
+import hmac
+import os
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel
+
+# (label, event name). Order = funnel order.
+STEPS = [
+    ("Visited",           "page_view"),
+    ("Signed up",         "signup"),
+    ("Viewed a product",  "product_view"),
+    ("Searched suppliers", "supplier_search"),
+    ("Hit credit limit",  "credits_exhausted"),
+    ("Clicked upgrade",   "upgrade_click"),
+    ("Started checkout",  "checkout_start"),
+    ("Paid",              "payment_success"),
+]
+EXTRA_EVENTS = {"login", "profit_calc", "checkout_failed"}
+ALLOWED = {e for _, e in STEPS} | EXTRA_EVENTS
+MAX_ROWS = 20000
+
+
+class TrackIn(BaseModel):
+    anon_id: str
+    event: str
+    user_email: Optional[str] = None
+    path: Optional[str] = None
+    props: dict = {}
+
+
+def log_event(supabase, event, user_email=None, anon_id="server", path=None, props=None):
+    """Use from backend code, e.g. webhook -> log_event(supabase, 'payment_success', email)."""
+    try:
+        supabase.table("user_events").insert({
+            "anon_id": anon_id, "user_email": user_email, "event": event,
+            "path": path, "props": props or {},
+        }).execute()
+    except Exception as e:
+        print(f"log_event failed: {e}")
+
+
+def _fetch_rows(supabase, since_iso):
+    rows, start = [], 0
+    while start < MAX_ROWS:
+        res = (supabase.table("user_events")
+               .select("created_at, anon_id, user_email, event, path, props")
+               .gte("created_at", since_iso)
+               .order("created_at", desc=False)
+               .range(start, start + 999)
+               .execute())
+        batch = res.data or []
+        rows.extend(batch)
+        if len(batch) < 1000:
+            break
+        start += 1000
+    return rows
+
+
+def build_router(supabase, verify_api_key):
+    r = APIRouter()
+
+    @r.post("/track")
+    def track(body: TrackIn, _=Depends(verify_api_key)):
+        if body.event not in ALLOWED or not body.anon_id:
+            return {"ok": False}
+        log_event(supabase, body.event, (body.user_email or "").lower() or None,
+                  body.anon_id[:64], (body.path or "")[:200], body.props)
+        return {"ok": True}
+
+    @r.get("/admin/journey")
+    def journey(days: int = 30, x_admin_key: str = Header(default="")):
+        expected = os.getenv("ADMIN_KEY", "")
+        if not expected or not hmac.compare_digest(x_admin_key, expected):
+            raise HTTPException(status_code=403, detail="Forbidden")
+
+        days = max(1, min(days, 180))
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        rows = _fetch_rows(supabase, since.isoformat())
+
+        # Stitch anonymous visits to the email they later signed up with.
+        anon_to_email = {}
+        for row in rows:
+            if row["user_email"]:
+                anon_to_email[row["anon_id"]] = row["user_email"]
+        for row in rows:
+            row["actor"] = row["user_email"] or anon_to_email.get(row["anon_id"]) or row["anon_id"]
+
+        step_index = {ev: i for i, (_, ev) in enumerate(STEPS)}
+
+        # Funnel: distinct people per step.
+        funnel_sets = {ev: set() for _, ev in STEPS}
+        for row in rows:
+            if row["event"] in funnel_sets:
+                funnel_sets[row["event"]].add(row["actor"])
+        funnel, prev = [], None
+        for label, ev in STEPS:
+            n = len(funnel_sets[ev])
+            funnel.append({
+                "label": label, "event": ev, "count": n,
+                "pct_of_prev": None if prev in (None, 0) else round(n / prev * 100, 1),
+            })
+            prev = n
+
+        # Daily visits and signups.
+        daily = defaultdict(lambda: {"visits": set(), "signups": set()})
+        for row in rows:
+            day = row["created_at"][:10]
+            if row["event"] == "page_view":
+                daily[day]["visits"].add(row["actor"])
+            elif row["event"] == "signup":
+                daily[day]["signups"].add(row["actor"])
+        daily_out = [{"day": d, "visits": len(v["visits"]), "signups": len(v["signups"])}
+                     for d, v in sorted(daily.items())]
+
+        # Per-user journey (known emails only).
+        users = {}
+        for row in rows:
+            email = row["user_email"] or anon_to_email.get(row["anon_id"])
+            if not email:
+                continue
+            u = users.setdefault(email, {"email": email, "first_seen": row["created_at"],
+                                         "last_seen": row["created_at"], "events": 0,
+                                         "furthest": -1, "last_event": row["event"]})
+            u["last_seen"] = row["created_at"]
+            u["last_event"] = row["event"]
+            u["events"] += 1
+            if row["event"] in step_index:
+                u["furthest"] = max(u["furthest"], step_index[row["event"]])
+        users_out = []
+        for u in users.values():
+            f = u.pop("furthest")
+            u["furthest_step"] = STEPS[f][0] if f >= 0 else "Visited"
+            u["paid"] = f == len(STEPS) - 1
+            users_out.append(u)
+        users_out.sort(key=lambda x: x["last_seen"], reverse=True)
+
+        recent = [{"created_at": x["created_at"], "actor": x["actor"], "event": x["event"],
+                   "path": x["path"], "props": x["props"]} for x in rows[-100:]][::-1]
+
+        return {"days": days, "total_events": len(rows), "truncated": len(rows) >= MAX_ROWS,
+                "funnel": funnel, "daily": daily_out, "users": users_out, "recent": recent}
+
+    return r
