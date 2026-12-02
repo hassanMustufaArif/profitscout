@@ -87,4 +87,92 @@ end $$;
 alter table public.webhook_events enable row level security;
 revoke all on public.webhook_events from anon, authenticated;
 
+-- A4. Trigram search support for ILIKE '%...%' (indexes in PART B).
+do $$
+begin
+  if exists (select 1 from pg_namespace where nspname = 'extensions') then
+    execute 'create extension if not exists pg_trgm with schema extensions';
+  else
+    execute 'create extension if not exists pg_trgm';
+  end if;
+end $$;
+
+-- A5. user_events (journey tracking) has no migration of its own: lock it to the service role when it exists.
+do $$
+begin
+  if to_regclass('public.user_events') is not null then
+    execute 'alter table public.user_events enable row level security';
+    execute 'revoke all on public.user_events from anon, authenticated';
+  end if;
+end $$;
+
+-- A6. /stats in one round-trip (replaces 5 count queries + a full-table scan in Python).
+-- Stage names follow main.py product_stage(): v2 names as stored; for rows with data_end_date the v1 names
+-- map hot -> emerging, pass -> saturated, watch -> peaking (growth known) / unknown (growth unknown).
+create or replace function public.catalogue_stats()
+returns json
+language sql stable security definer set search_path = public as $$
+  with a as (
+    select coalesce(nullif(category, ''), 'Other') as category,
+           lower(nullif(btrim(trend_phase), ''))   as phase,
+           gmv_growth_pct, data_end_date, window_days, virality_score
+      from tiktok_products
+     where is_active
+  ), s as (
+    select a.*,
+           case
+             when phase is null then 'unknown'
+             when data_end_date is null
+               or phase in ('emerging', 'rising', 'peaking', 'saturated', 'unknown') then phase
+             when phase = 'watch' then case when gmv_growth_pct is null then 'unknown' else 'peaking' end
+             when phase = 'hot'  then 'emerging'
+             when phase = 'pass' then 'saturated'
+             else phase
+           end as stage
+      from a
+  )
+  select json_build_object(
+    'total',  (select count(*) from s),
+    'hot',    (select count(*) filter (where virality_score >= 80) from s),
+    'rising', (select count(*) filter (where virality_score >= 65 and virality_score < 80) from s),
+    'watch',  (select count(*) filter (where virality_score >= 50 and virality_score < 65) from s),
+    'low',    (select count(*) filter (where virality_score < 50) from s),
+    'stages', coalesce((select json_object_agg(stage, n) from (select stage, count(*) as n from s group by stage) g), '{}'::json),
+    'categories', coalesce((select json_agg(json_build_object('name', category, 'count', n) order by n desc, category)
+                              from (select category, count(*) as n from s group by category
+                                     order by count(*) desc, category limit 5) c), '[]'::json),
+    'data_end_date', (select to_char(max(data_end_date), 'YYYY-MM-DD') from s),
+    'window_days', coalesce((select json_agg(w order by w) from (select distinct window_days as w from s
+                              where window_days is not null and window_days <> 0) d), '[]'::json)
+  );
+$$;
+revoke all on function public.catalogue_stats() from public, anon, authenticated;
+
 commit;
+
+-- ============================================================================================
+-- PART B (NOT in a transaction): run each statement on its own.
+-- CREATE INDEX CONCURRENTLY cannot run inside a transaction block (BEGIN ... COMMIT), and the Supabase SQL
+-- editor runs a multi-statement script as one transaction, so paste and run these ONE AT A TIME.
+-- gin_trgm_ops comes from pg_trgm (A4); the editor's search_path includes the extensions schema.
+-- ============================================================================================
+
+-- Paid /products list: is_active = true ORDER BY virality_score DESC, gmv_7d DESC NULLS LAST, id
+create index concurrently if not exists tiktok_products_list_idx
+  on public.tiktok_products (virality_score desc, gmv_7d desc nulls last, id) where is_active;
+
+-- /creators (and the Free top 10): ORDER BY gmv_total DESC NULLS LAST, tiktok_handle
+create index concurrently if not exists creators_gmv_idx
+  on public.creators (gmv_total desc nulls last, tiktok_handle);
+
+-- /shops: ORDER BY gmv_total DESC NULLS LAST, id
+create index concurrently if not exists shops_gmv_idx
+  on public.shops (gmv_total desc nulls last, id);
+
+-- ILIKE '%...%' on search (product_name), the category filter, and similar creators (niche)
+create index concurrently if not exists tiktok_products_name_trgm_idx
+  on public.tiktok_products using gin (product_name gin_trgm_ops);
+create index concurrently if not exists tiktok_products_category_trgm_idx
+  on public.tiktok_products using gin (category gin_trgm_ops);
+create index concurrently if not exists creators_niche_trgm_idx
+  on public.creators using gin (niche gin_trgm_ops);

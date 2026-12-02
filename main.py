@@ -463,6 +463,22 @@ def _cached(key, loader, ttl: int):
     return val
 
 
+_single_flight_locks: dict = {}
+
+
+def _cached_single_flight(key, loader, ttl: int):
+    """_cached, but concurrent cold requests for the same key wait for ONE loader run instead of all
+    recomputing it (the /stats stampede after every deploy / import)."""
+    now = time.time()
+    with _free_cache_lock:
+        hit = _free_cache.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+        lock = _single_flight_locks.setdefault(key, threading.Lock())
+    with lock:
+        return _cached(key, loader, ttl)
+
+
 def clear_list_caches() -> None:
     with _free_cache_lock:
         _free_cache.clear()
@@ -751,12 +767,60 @@ def get_products_by_tier(
 @limiter.limit(LIST_LIMIT, key_func=ip_key)
 def get_stats(request: Request, api_key: str = Security(verify_api_key)):
     try:
-        return _cached("stats", _load_stats, LIST_CACHE_SECONDS)
+        return _cached_single_flight("stats", _load_stats, LIST_CACHE_SECONDS)
     except Exception:
         raise server_error("/stats")
 
 
+def _stats_body(total, hot, rising, watch, low, stages, top_categories, data_end_date, windows) -> dict:
+    stages = {**{s: 0 for s in V2_STAGES}, **(stages or {})}
+    windows = sorted(windows or [])
+    return {
+        "success": True,
+        "stats": {
+            "total_products": total,
+            # Score buckets, labelled "Score 80+" etc. in the UI. These legacy keys are the SAME
+            # numbers as score_tiers below and as /products/tier/{hot|rising|watch|pass}.
+            "hot":            hot,
+            "rising":         rising,
+            "watch":          watch,
+            # One definition everywhere: "hot" = virality_score >= 80. Life-cycle stages
+            # (emerging / rising / peaking / saturated / unknown) are a separate axis, never "hot".
+            "score_tiers": {
+                "score_80_plus": hot,
+                "score_65_79":   rising,
+                "score_50_64":   watch,
+                "score_below_50": low,
+            },
+            "hot_definition": f"virality_score >= {HOT_MIN_SCORE}",
+            # life-cycle stages, v2 names, active rows only
+            "stages":         stages,
+            "data_end_date":  data_end_date,
+            "window_days":    windows[0] if len(windows) == 1 else (windows or None),
+            "top_categories": top_categories,
+        }
+    }
+
+
 def _load_stats() -> dict:
+    """One SQL round-trip (catalogue_stats(), migration 20261203_remediation.sql). Before that migration
+    runs, the old Python path below is used."""
+    try:
+        d = supabase.rpc("catalogue_stats", {}).execute().data
+        if isinstance(d, list):
+            d = d[0] if d else None
+        if isinstance(d, dict) and "total" in d:
+            return _stats_body(int(d["total"]), int(d["hot"]), int(d["rising"]), int(d["watch"]), int(d["low"]),
+                               {k: int(v) for k, v in (d.get("stages") or {}).items()},
+                               [{"name": c["name"], "count": int(c["count"])} for c in d.get("categories") or []],
+                               d.get("data_end_date"), d.get("window_days"))
+    except Exception:
+        logger.warning("catalogue_stats RPC unavailable; using the Python stats scan "
+                       "(run supabase/migrations/20261203_remediation.sql)")
+    return _load_stats_scan()
+
+
+def _load_stats_scan() -> dict:
     # Exact counts (PostgREST caps a plain select at max-rows, default 1000).
     def n(lo=None, below=None):
         def build():
@@ -790,32 +854,9 @@ def _load_stats() -> dict:
         if p.get("window_days"):
             windows.add(p["window_days"])
     top_categories = sorted(categories.items(), key=lambda x: x[1], reverse=True)[:5]
-
-    return {
-        "success": True,
-        "stats": {
-            "total_products": total,
-            # Score buckets, labelled "Score 80+" etc. in the UI. These legacy keys are the SAME
-            # numbers as score_tiers below and as /products/tier/{hot|rising|watch|pass}.
-            "hot":            hot,
-            "rising":         rising,
-            "watch":          watch,
-            # One definition everywhere: "hot" = virality_score >= 80. Life-cycle stages
-            # (emerging / rising / peaking / saturated / unknown) are a separate axis, never "hot".
-            "score_tiers": {
-                "score_80_plus": hot,
-                "score_65_79":   rising,
-                "score_50_64":   watch,
-                "score_below_50": low,
-            },
-            "hot_definition": f"virality_score >= {HOT_MIN_SCORE}",
-            # life-cycle stages, v2 names, active rows only
-            "stages":         stages,
-            "data_end_date":  max(end_dates) if end_dates else None,
-            "window_days":    sorted(windows)[0] if len(windows) == 1 else (sorted(windows) or None),
-            "top_categories": [{"name": k, "count": v} for k, v in top_categories]
-        }
-    }
+    return _stats_body(total, hot, rising, watch, low, stages,
+                       [{"name": k, "count": v} for k, v in top_categories],
+                       max(end_dates) if end_dates else None, windows)
 
 
 # ==============================================================================
@@ -3230,7 +3271,7 @@ def _unlocked_for(unlocks: dict, pid: str, need: str) -> bool:
 
 def _free_total_available() -> Optional[int]:
     try:
-        return int(_cached("stats", _load_stats, LIST_CACHE_SECONDS)["stats"]["total_products"])
+        return int(_cached_single_flight("stats", _load_stats, LIST_CACHE_SECONDS)["stats"]["total_products"])
     except Exception:
         return None
 
