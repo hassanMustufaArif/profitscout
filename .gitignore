@@ -23,3 +23,6 @@ Extras/
 /data/*/
 Handover*.txt
 sourcing_debug/
+
+# Creators v2 job output (scraped data, never commit)
+creators_out/
