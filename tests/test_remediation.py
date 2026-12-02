@@ -116,6 +116,21 @@ def test_catalogue_shops_free_get_a_bucket_not_revenue():
     assert paid[0]["revenue_window"] > 0 and paid[0]["revenue_share_pct"] > 0 and "revenue_bucket" not in paid[0]
 
 
+def test_shops_table_free_get_no_money_numbers():
+    DB.tables["shops"] = [{"id": i, "shop_name": f"S{i}", "gmv_total": 54_321.0 - i, "gmv_7d": 7_777.0,
+                           "video_revenue": 4_444.0, "units_sold": 999, "gmv_growth_pct": 12.5,
+                           "follower_count": 100} for i in range(3)]
+    free = client.get("/shops", headers=H()).json()["shops"]
+    assert free and all(s["gmv_total"] is None and s["gmv_7d"] is None and s["video_revenue"] is None
+                        and s["units_sold"] is None for s in free)
+    assert free[0]["revenue_bucket"]
+    assert free[0]["revenue_locked"] is True and free[0]["gmv_growth_pct"] == 12.5 and free[0]["follower_count"] == 100
+    assert "54321" not in json.dumps(free) and "7777" not in json.dumps(free)
+    DB.add_user("p", "pro@example.com", plan="pro")
+    paid = client.get("/shops", headers=H("p")).json()["shops"]
+    assert paid[0]["gmv_total"] == 54_321.0 and "revenue_bucket" not in paid[0]
+
+
 # ---------------------------------------------------------------- 4. daily quota
 def _creators(n=25):
     DB.tables["creators"] = [{"id": i, "tiktok_handle": f"h{i:02d}", "gmv_total": 1000 - i,

@@ -6,6 +6,7 @@ API Docs:  http://127.0.0.1:8000/docs  (only when ENABLE_DOCS=true)
 """
 from fastapi.responses import PlainTextResponse
 import os
+import re
 import httpx
 import jwt
 import time
@@ -495,6 +496,17 @@ def free_top_creators() -> list:
     # masked handle, rounded followers and a masked email; the rest only show whether an email exists.
     # Handles, names, profile / TikTok / video links and contact emails are never sent to Free.
     return [cv2.lock_list_creator(r, partial=(i < FREE_CREATOR_TEASER_ROWS)) for i, r in enumerate(rows)]
+
+
+_SHOP_MONEY_KEY = re.compile(r"(gmv|revenue|sales|units|orders|sold)", re.I)
+
+
+def lock_shop_revenue(row: dict) -> dict:
+    """Free /shops: never send a shop's money numbers (a one-product shop gives that product's revenue away).
+    Every revenue-like column is nulled, whatever the shops export adds later; only a coarse bucket is sent."""
+    out = {k: (None if _SHOP_MONEY_KEY.search(k) and k != "gmv_growth_pct" else v) for k, v in row.items()}
+    out.update(revenue_locked=True, revenue_bucket=cv2.gmv_bucket(row.get("gmv_total")))
+    return out
 
 
 def free_top_shops() -> tuple[list, Optional[int]]:
@@ -2036,6 +2048,7 @@ def get_shops(
     try:
         if not is_paid(plan):
             rows, _ = free_top_shops()
+            rows = [lock_shop_revenue(r) for r in rows]
             return {"shops": rows, "total": len(rows), "limit": FREE_PRODUCT_LIMIT, "offset": 0, "plan": plan}
 
         # Valid sort columns
