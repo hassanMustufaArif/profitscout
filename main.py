@@ -3356,3 +3356,7 @@ def _process_unlock_refund(data: dict, attrs: dict) -> dict:
 
 app.include_router(build_router(supabase, verify_api_key, limiter=limiter,
                                 user_from_request=credits_v2.user_from_request))
+
+# Public blog (GET /blog/posts, /blog/posts/{slug}) and GET /sitemap.xml for the main site.
+from blog import build_blog_router  # noqa: E402
+app.include_router(build_blog_router(supabase, limiter=limiter, key_func=ip_key))
