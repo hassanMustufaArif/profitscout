@@ -15,10 +15,6 @@ class Result:
         self.count = count
 
 
-def _cmp_val(v):
-    return (v is None, v)
-
-
 class Query:
     def __init__(self, db, table):
         self.db, self.table = db, table
@@ -118,7 +114,8 @@ class Query:
         return self._f(lambda r: any(test(p, r) for p in split(expr)))
 
     def order(self, c, desc=False, nullsfirst=None):
-        self.orders.append((c, desc))
+        # Postgres default: NULLS FIRST for DESC, NULLS LAST for ASC.
+        self.orders.append((c, desc, desc if nullsfirst is None else nullsfirst))
         return self
 
     def range(self, a, b):
@@ -189,8 +186,10 @@ class Query:
             for r in match:
                 rows.remove(r)
             return Result(copy.deepcopy(match))
-        for c, desc in reversed(self.orders):
-            match.sort(key=lambda r: _cmp_val(r.get(c)), reverse=desc)
+        for c, desc, nulls_first in reversed(self.orders):
+            have = sorted((r for r in match if r.get(c) is not None), key=lambda r: r.get(c), reverse=desc)
+            none = [r for r in match if r.get(c) is None]
+            match = none + have if nulls_first else have + none
         total = len(match)
         if self.lo is not None:
             match = match[self.lo:self.hi + 1]

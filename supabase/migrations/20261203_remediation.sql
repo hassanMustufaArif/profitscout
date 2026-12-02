@@ -176,3 +176,15 @@ create index concurrently if not exists tiktok_products_category_trgm_idx
   on public.tiktok_products using gin (category gin_trgm_ops);
 create index concurrently if not exists creators_niche_trgm_idx
   on public.creators using gin (niche gin_trgm_ops);
+
+-- /products and /search ?sort=... (2026-12-03): ORDER BY <col> DESC|ASC NULLS LAST, id on active rows.
+-- A btree index can be scanned backwards, so the DESC index also serves sort=...&dir=asc
+-- (ASC NULLS FIRST order; the planner may still sort for ASC NULLS LAST, which is fine at this size).
+-- sort=virality_score with no other keys uses tiktok_products_list_idx above.
+create index concurrently if not exists tiktok_products_gmv_sort_idx
+  on public.tiktok_products (gmv_7d desc nulls last, id) where is_active;
+create index concurrently if not exists tiktok_products_growth_sort_idx
+  on public.tiktok_products (gmv_growth_pct desc nulls last, id) where is_active;
+-- also serves ?launched_within=N (launch_date >= today - N)
+create index concurrently if not exists tiktok_products_launch_sort_idx
+  on public.tiktok_products (launch_date desc nulls last, id) where is_active;

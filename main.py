@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from apscheduler.schedulers.background import BackgroundScheduler
 from supabase import create_client, Client, ClientOptions
 from dotenv import load_dotenv
-from typing import Optional
+from typing import Literal, Optional
 import hmac
 import hashlib
 import json
@@ -473,6 +473,66 @@ def _order_products(q):
              .order("id"))
 
 
+# ------------------------------------------------------------------------------
+# List sort / launch filter (2026-12-03). The client picks a sort KEY; the column comes from this
+# dict, never from the request. Every sort puts nulls last and breaks ties by id so pages are stable.
+# ------------------------------------------------------------------------------
+SORT_COLUMNS = {
+    "virality_score": "virality_score",
+    "gmv_7d":         "gmv_7d",
+    "growth":         "gmv_growth_pct",
+    "launch_date":    "launch_date",
+}
+SortKey = Literal["virality_score", "gmv_7d", "growth", "launch_date"]
+SortDir = Literal["asc", "desc"]
+# Free never sorts by revenue: the order of the blurred rows would give their hidden GMV ranking away.
+FREE_SORT_KEYS = frozenset({"virality_score", "growth", "launch_date"})
+
+
+def _launch_cutoff(days: int) -> str:
+    return (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()
+
+
+def _order_list(q, sort: Optional[str], direction: str):
+    """Paid list order: the whitelisted column (nulls last) then id, or the default order when no sort."""
+    col = SORT_COLUMNS.get(sort or "")
+    if not col:
+        return _order_products(q)
+    return q.order(col, desc=(direction != "asc"), nullsfirst=False).order("id")
+
+
+def _apply_launch_filter(q, launched_within: Optional[int]):
+    # gte excludes NULL launch_date rows, as intended.
+    return q.gte("launch_date", _launch_cutoff(launched_within)) if launched_within else q
+
+
+def _free_sort_filter(view: list, originals: list, sort: Optional[str], direction: str,
+                      launched_within: Optional[int]) -> list:
+    """Free list: filter / sort ONLY inside the fixed top 10, in Python. `view` is the (possibly blurred)
+    list in default order, so which rows are unblurred never depends on the sort; keys are read from
+    the unblurred `originals` (blurred rows carry no score). sort=gmv_7d is ignored for Free."""
+    by_id = {str(o.get("id")): o for o in originals}
+    rows = list(view)
+    if launched_within:
+        cutoff = _launch_cutoff(launched_within)
+        rows = [r for r in rows
+                if by_id.get(str(r.get("id")), {}).get("launch_date")
+                and str(by_id[str(r.get("id"))]["launch_date"])[:10] >= cutoff]
+    col = SORT_COLUMNS.get(sort or "") if sort in FREE_SORT_KEYS else None
+    if not col:
+        return rows
+
+    def val(r):
+        return by_id.get(str(r.get("id")), {}).get(col)
+
+    rows.sort(key=lambda r: str(r.get("id")))
+    have = [r for r in rows if val(r) is not None]
+    none = [r for r in rows if val(r) is None]
+    key = (lambda r: str(val(r))[:10]) if col == "launch_date" else (lambda r: float(val(r)))
+    have.sort(key=key, reverse=(direction != "asc"))          # stable: id stays the tie-breaker
+    return have + none
+
+
 def free_top_products() -> list:
     return present_products(_cached_top("products", lambda: (
         _order_products(supabase.table("tiktok_products").select("*")
@@ -584,6 +644,9 @@ def get_products(
     min_price:   Optional[float]= Query(default=None),
     max_price:   Optional[float]= Query(default=None),
     shop_name:   Optional[str]  = Query(default=None, max_length=300, description="Exact shop name (case-insensitive)"),
+    sort:        Optional[SortKey] = Query(default=None, description="virality_score | gmv_7d | growth | launch_date"),
+    dir:         SortDir        = Query(default="desc"),
+    launched_within: Optional[int] = Query(default=None, ge=1, le=3650, description="Only products launched in the last N days"),
     limit:       int            = Query(default=PRODUCTS_DEFAULT_LIMIT, ge=1, le=100),
     offset:      int            = Query(default=0,   ge=0),
     api_key:     str            = Security(verify_api_key),
@@ -591,7 +654,9 @@ def get_products(
     plan = get_user_plan(request)
     try:
         if not is_paid(plan):
-            rows, extra = free_list_view(free_top_products(), request)
+            top = free_top_products()
+            rows, extra = free_list_view(top, request)
+            rows = _free_sort_filter(rows, top, sort, dir, launched_within)
             return _free_list_response(rows, extra, plan)
 
         def load():
@@ -612,14 +677,15 @@ def get_products(
                 query = query.lte("tiktok_price", max_price)
             if shop_name:
                 query = query.ilike("shop_name", _like_exact(shop_name))
+            query = _apply_launch_filter(query, launched_within)
             # The stage filter runs in the DB (see _stage_filter): filtering after .range() made
             # pages shorter than `limit`, which a client reads as "last page".
             # count="exact" gives total_available from the same query (served by tiktok_products_list_idx).
-            res = _order_products(query).range(offset, offset + limit - 1).execute()
+            res = _order_list(query, sort, dir).range(offset, offset + limit - 1).execute()
             return present_products(res.data), res.count
 
         key = ("paid-products", min_score, max_score, trend_phase, category, min_price, max_price, shop_name,
-               limit, offset)
+               sort, dir if sort else None, launched_within, limit, offset)
         rows, total = _cached(key, load, LIST_CACHE_SECONDS)
 
         return {
@@ -956,6 +1022,9 @@ def calculate_profit(req: ProfitRequest, request: Request, api_key: str = Securi
 def search_products(
     request: Request,
     q:       str = Query(..., min_length=2, max_length=200, description="Search keyword"),
+    sort:    Optional[SortKey] = Query(default=None),
+    dir:     SortDir = Query(default="desc"),
+    launched_within: Optional[int] = Query(default=None, ge=1, le=3650),
     limit:   int = Query(default=PRODUCTS_DEFAULT_LIMIT, ge=1, le=100),
     offset:  int = Query(default=0,  ge=0),
     api_key: str = Security(verify_api_key),
@@ -965,18 +1034,17 @@ def search_products(
         if not is_paid(plan):
             # Free / signed-out: the same fixed top 10 as /products. q is ignored on purpose:
             # searching would let anyone page through the paid catalogue 10 rows at a time.
-            rows, extra = free_list_view(free_top_products(), request)
+            top = free_top_products()
+            rows, extra = free_list_view(top, request)
+            rows = _free_sort_filter(rows, top, sort, dir, launched_within)
             return _free_list_response(rows, extra, plan, query=q)
 
-        result = (
-            _order_products(
-                supabase.table("tiktok_products")
-                .select("*", count="exact")
-                .eq("is_active", True)
-                .ilike("product_name", f"%{_like_exact(q)}%"))
-            .range(offset, offset + limit - 1)
-            .execute()
-        )
+        query = _apply_launch_filter(
+            supabase.table("tiktok_products")
+            .select("*", count="exact")
+            .eq("is_active", True)
+            .ilike("product_name", f"%{_like_exact(q)}%"), launched_within)
+        result = _order_list(query, sort, dir).range(offset, offset + limit - 1).execute()
         rows = present_products(result.data)
 
         return {

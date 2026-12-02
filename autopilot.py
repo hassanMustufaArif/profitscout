@@ -9,6 +9,7 @@ Usage (local test):
     python autopilot.py
 """
 
+import logging
 import os
 import jwt
 import time
@@ -19,6 +20,7 @@ from dotenv import load_dotenv
 from supabase import create_client
 
 load_dotenv()
+log = logging.getLogger("autopilot")
 
 SUPABASE_URL        = os.getenv("SUPABASE_URL")
 SUPABASE_KEY        = os.getenv("SUPABASE_KEY")
@@ -26,7 +28,7 @@ GROQ_API_KEY        = os.getenv("GROQ_API_KEY")
 GHOST_ADMIN_API_KEY = os.getenv("GHOST_ADMIN_API_KEY")
 GHOST_URL           = os.getenv("GHOST_URL", "https://blog.tikprofitpro.shop")
 UNSPLASH_ACCESS_KEY = os.getenv("UNSPLASH_ACCESS_KEY")
-INDEXNOW_KEY        = os.getenv("INDEXNOW_KEY", "tikprofitpro2026xK9mN3")
+INDEXNOW_KEY        = os.getenv("INDEXNOW_KEY", "")   # set on Render; no default in code
 GROQ_MODEL          = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
 KEYWORDS = [
@@ -250,6 +252,10 @@ def publish_to_ghost(title, content_md, feature_image_url=None):
 
 
 def ping_indexnow(post_url):
+    if not INDEXNOW_KEY:
+        log.warning("INDEXNOW_KEY is not set: skipping the IndexNow ping")
+        print("  IndexNow: skipped (INDEXNOW_KEY not set)")
+        return
     try:
         payload = {
             "host":    "blog.tikprofitpro.shop",
@@ -260,7 +266,7 @@ def ping_indexnow(post_url):
                             json=payload, timeout=10)
         print("  IndexNow: " + str(res.status_code))
     except Exception as e:
-        print("  IndexNow error: " + str(e))
+        print("  IndexNow error: " + type(e).__name__)
 
 
 def already_posted_today():
