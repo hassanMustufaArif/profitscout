@@ -493,7 +493,19 @@ def test_admin_import_rejects_oversize_by_header():
 
 def test_admin_import_dry_run_works(tmp_path):
     DB.add_user("adm", "boss@example.com", confirmed=True)
-    csv_text = open(os.path.join(ROOT, "data", "kitchen_export.csv"), "rb").read()
+    # Made-up rows in the Kalodata product-export layout (data/*.csv is no longer tracked in git).
+    csv_text = (
+        "Date Range,Product Name,img_url,Category,Price($),Launch Date,Product Rating,Item Sold,Avg. Unit Price($),"
+        "Commission Rate,Revenue($),Live Revenue($),Video Revenue($),Shopping Mall Revenue($),Creator Number,"
+        "Creator Conversion Ratio,KalodataUrl,TikTokUrl\n"
+        "2026-01-25~2026-02-23,Test cookware set,https://cdn.example.com/a.jpeg,Kitchenware > Cookware,56.39,"
+        "2025-07-22,4.6,4366,51.14,5%,223269.34,209297.51,11612.3,2359.53,119,36.97%,"
+        "https://www.kalodata.com/product/detail?id=1731479387594331116,"
+        "https://www.tiktok.com/shop/pdp/1731479387594331116\n"
+        "2026-01-25~2026-02-23,Test pan,https://cdn.example.com/b.jpeg,Kitchenware > Cookware,19.99,"
+        "2024-11-17,4.7,3060,19.92,10%,61000.0,0,61000.0,0,75,40.1%,"
+        "https://www.kalodata.com/product/detail?id=1729711328833081826,"
+        "https://www.tiktok.com/shop/pdp/1729711328833081826\n").encode()
     files = [("files", ("kitchen_export.csv", io.BytesIO(csv_text), "text/csv"))]
     r = client.post("/admin/import", files=files, data={"dry_run": "true"}, headers=H("adm"))
     assert r.status_code == 200, r.text

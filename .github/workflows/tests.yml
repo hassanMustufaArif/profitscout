@@ -20,7 +20,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        # 3.12 = what the pinned requirements need (Deprecated==3.0.1 has no 3.11 build) and what
+        # creators.yml uses. presource.yml installs its own requirements-presource.txt on 3.11.
+        python-version: ["3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
