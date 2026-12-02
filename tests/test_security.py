@@ -505,26 +505,18 @@ def test_admin_import_dry_run_works(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# L5 ai-proxy clamp (when legacy routes are switched on)
+# Phase 4 (2026-12-03): the job-board / CV / ai-proxy routes and /sourcing/jobs are deleted, not just off
 # ---------------------------------------------------------------------------
-def test_ai_proxy_clamps_model_and_tokens(monkeypatch):
+@pytest.mark.parametrize("method,path", [
+    ("post", "/api/ai-proxy"), ("post", "/api/parse-cv"), ("get", "/api/extract-email?url=https://x.com"),
+    ("get", "/api/jobs"), ("get", "/jobs"), ("get", "/sourcing/jobs/1"),
+])
+def test_deleted_legacy_routes_are_gone_even_with_the_flag(monkeypatch, method, path):
     monkeypatch.setattr(main, "ENABLE_LEGACY_ENDPOINTS", True)
     monkeypatch.setattr(main, "ADMIN_SECRET", "adm-secret")
-    seen = {}
-
-    class FakeAsync:
-        class chat:
-            class completions:
-                @staticmethod
-                async def create(**k):
-                    seen.update(k)
-                    from types import SimpleNamespace as N
-                    return N(choices=[N(message=N(content="hi"))])
-    monkeypatch.setattr(main, "openai_client", FakeAsync)
-    r = client.post("/api/ai-proxy", json={"model": "o1-pro", "max_tokens": 100000, "messages": []},
-                    headers={**H(), "X-Admin-Secret": "adm-secret"})
-    assert r.status_code == 200
-    assert seen["model"] == "gpt-4o-mini" and seen["max_tokens"] == 2000
+    r = getattr(client, method)(path, headers={**H(), "X-Admin-Secret": "adm-secret"})
+    assert r.status_code in (404, 405)
+    assert not hasattr(main, "openai_client") and not hasattr(main, "ping_google")
 
 
 # ---------------------------------------------------------------------------

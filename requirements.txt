@@ -69,8 +69,6 @@ pdfminer.six>=20251230
 pypdfium2==5.15.0
 APScheduler==3.11.3
 tzlocal==5.4.5
-anthropic==2.6.0
-crawlbase==1.1.0
 slowapi==0.1.10
 limits==5.8.0
 Deprecated==3.0.1

@@ -10,19 +10,17 @@ import httpx
 import jwt
 import time
 from fastapi import APIRouter
-from fastapi import Request, UploadFile, File
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi import FastAPI, HTTPException, Query, Security, Request
 from datetime import datetime, timezone, timedelta
 from fastapi.security.api_key import APIKeyHeader
 from pydantic import BaseModel
-from supplier_engine import find_suppliers, find_suppliers_by_platform, initialize_credits
+from supplier_engine import find_suppliers_by_platform
 import credits as credits_v2
 import billing_diag
 from db_paging import fetch_all, count_exact
 from fastapi.middleware.cors import CORSMiddleware
 from apscheduler.schedulers.background import BackgroundScheduler
-from openai import AsyncOpenAI
 from supabase import create_client, Client, ClientOptions
 from dotenv import load_dotenv
 from typing import Optional
@@ -40,7 +38,7 @@ from limits import parse as _parse_limit
 from limits.storage import MemoryStorage
 from limits.strategies import MovingWindowRateLimiter
 from security import (normalize_plan, is_paid, normalize_email, email_hash, parse_uuid,
-                      client_ip, safe_fetch, is_http_url)
+                      client_ip, is_http_url)
 from supplier_engine import SUPPLIER_PUBLIC_COLUMNS, public_supplier
 import creators_v2 as cv2
 from journey import build_router, log_event
@@ -49,7 +47,6 @@ from journey import build_router, log_event
 
 load_dotenv()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 from openai import OpenAI as _SyncOpenAI
 openai_sync_client = _SyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
@@ -58,8 +55,6 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 OPENAI_FALLBACK_MODEL = os.getenv("OPENAI_FALLBACK_MODEL", "gpt-4o-mini")
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
-ADZUNA_ID  = os.environ.get("ADZUNA_APP_ID", "")
-ADZUNA_KEY = os.environ.get("ADZUNA_APP_KEY", "")
 
 class GenerateListingRequest(BaseModel):
     product_name: str
@@ -301,13 +296,6 @@ SUPPLIER_KEEP = int(os.getenv("SOURCING_KEEP_TOP", "3"))
 UPGRADE_MESSAGE = "This product is part of the Pro catalogue. Upgrade to Pro to see it."
 
 
-def gate_list(plan: str, limit: int, offset: int) -> tuple[int, int]:
-    """Kept for compatibility. Unpaid callers no longer reach a filtered query at all (see free_top_*)."""
-    if not is_paid(plan):
-        return min(limit, FREE_PRODUCT_LIMIT), 0
-    return limit, offset
-
-
 ADMIN_PLAN = "ultimate"
 
 
@@ -349,14 +337,6 @@ def get_user_plan(request: Request) -> str:
     # ran on every list page (5 parallel /products calls per Products load). /credits and
     # consume_credit() both create / roll over the credit row themselves.
     return access_plan(user, _db_plan(user.email))
-
-
-def ensure_user_credits(user_email: str, plan: str):
-    """Create/roll over the credit row. Plan comes from users.plan inside the DB function."""
-    try:
-        credits_v2.get_balance(user_email)
-    except Exception:
-        logger.warning("ensure_user_credits failed for user %s", email_hash(user_email))
 
 
 # ------------------------------------------------------------------------------
@@ -1111,11 +1091,6 @@ _amazon_inflight: set = set()
 _amazon_inflight_lock = threading.Lock()
 
 
-def _plan_for_email(email: str) -> str:
-    """Stored users.plan (kept for callers that only have an email; access checks use access_plan)."""
-    return _db_plan(email)
-
-
 def _safe_is_unlocked(email: str, product_id: str, platform: str) -> bool:
     try:
         return bool(credits_v2.is_unlocked(email, product_id, platform))
@@ -1240,28 +1215,6 @@ def get_suppliers(product_id: str, request: Request, user=Depends(resolve_user),
                   api_key: str = Security(verify_api_key)):
     """Legacy route. Used to give unlimited free Alibaba searches; now same rules as above."""
     return _supplier_search(product_id, "alibaba", request, True)
-
-
-@app.get("/sourcing/jobs/{job_id}")
-@limiter.limit(POLL_LIMIT)
-def get_sourcing_job(job_id: int, request: Request, user=Depends(resolve_user),
-                     api_key: str = Security(verify_api_key)):
-    """Frontend polls this every 3s after a photo search was queued (worker mode only)."""
-    email = user.email if user else None
-    if not email:
-        raise HTTPException(status_code=401, detail="Sign in required")
-    jobs = supabase.table("sourcing_jobs").select("*").eq("id", job_id).limit(1).execute().data
-    job = jobs[0] if jobs else None
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-    out = {"job_id": job_id, "status": job["status"]}
-    # Suppliers only for users who actually unlocked this product+platform.
-    if job["status"] == "done" and credits_v2.is_unlocked(email, job["product_id"], job["platform"]):
-        prows = supabase.table("tiktok_products").select("id, tiktok_price").eq("id", job["product_id"]).limit(1).execute().data
-        out["suppliers"] = [public_supplier(r) for r in verified_suppliers(prows[0], job["platform"])] if prows else []
-    if job["status"] in ("done", "no_match", "failed"):
-        out["credits"] = _balance(email)
-    return out
 
 
 # ==============================================================================
@@ -1886,7 +1839,7 @@ async def publish_blog_post(request: Request):
     if data.get("posts"):
         published_slug = data["posts"][0].get("slug", slug)
         published_url  = f"https://blog.tikprofitpro.shop/{published_slug}/"
-        await ping_google(published_url)
+        await ping_indexnow(published_url)
         logger.info("Published and pinged: %s", published_url)
 
     return data
@@ -1947,31 +1900,18 @@ async def get_image(request: Request, query: str = "ecommerce"):
         logger.exception("get-image failed")
         return {"url": None, "error": "Image search failed"}
     
-    # ─── Google Search Console Auto-Ping ─────────────────────────────
-async def ping_google(url: str):
-    """Ping Google to index a new URL immediately after publishing"""
-    import httpx
+async def ping_indexnow(url: str):
+    """IndexNow (Bing, Yandex, ...) after a publish. The old google.com/ping?sitemap= endpoint is retired."""
+    key = os.environ.get("INDEXNOW_KEY", "")
+    if not key:
+        return
     try:
-        # Method 1: Google Ping (IndexNow)
         async with httpx.AsyncClient() as client:
-            # Ping Google Search via IndexNow protocol
-            await client.get(
-                f"https://www.google.com/ping?sitemap=https://blog.tikprofitpro.shop/sitemap.xml",
-                timeout=10.0,
-            )
-            # Also ping Bing (IndexNow) — they share signals with Google
-            await client.post(
-                "https://api.indexnow.org/indexnow",
-                json={
-                    "host":    "blog.tikprofitpro.shop",
-                    "key":     os.environ.get("INDEXNOW_KEY", ""),
-                    "urlList": [url],
-                },
-                headers={"Content-Type": "application/json"},
-                timeout=10.0,
-            )
+            await client.post("https://api.indexnow.org/indexnow",
+                              json={"host": "blog.tikprofitpro.shop", "key": key, "urlList": [url]},
+                              headers={"Content-Type": "application/json"}, timeout=10.0)
     except Exception as e:
-        logger.warning("Ping error (non-fatal): %s", type(e).__name__)
+        logger.warning("IndexNow ping error (non-fatal): %s", type(e).__name__)
 
 
 @app.get("/indexnow")
@@ -2269,311 +2209,6 @@ def get_creators(
         raise
     except Exception:
         raise server_error("/creators")
-
-# ================================================================
-# /api/jobs — real jobs from Remotive + Adzuna
-# ================================================================
-@app.get("/api/jobs", dependencies=[Depends(require_legacy)])
-async def get_jobs(request: Request, niches: str = "", location: str = "remote", job_type: str = "Any"):
-    require_admin(request)
-    niche_list = [n.strip().lower() for n in niches.split(",") if n.strip()]
-    all_jobs = []
- 
-    # 1. REMOTIVE — free, no key needed
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            for niche in niche_list[:3]:
-                r = await client.get(
-                    f"https://remotive.com/api/remote-jobs?search={niche.replace(' ','+')}&limit=20"
-                )
-                if r.status_code == 200:
-                    for j in r.json().get("jobs", []):
-                        all_jobs.append({
-                            "id":          str(j.get("id")),
-                            "title":       j.get("title", ""),
-                            "company":     j.get("company_name", ""),
-                            "source":      "Remotive",
-                            "location":    j.get("candidate_required_location", "Remote"),
-                            "type":        j.get("job_type", "full_time").replace("_", "-").title(),
-                            "salary":      j.get("salary") or "Not listed",
-                            "description": (j.get("description", "")[:300] + "...").strip(),
-                            "url":         j.get("url", ""),
-                            "applyEmail":  "",
-                            "postedDate":  j.get("publication_date", "")[:10],
-                            "skills":      j.get("tags", [])[:6],
-                            "badge":       "new",
-                            "real":        True,
-                        })
-    except Exception as e:
-        print(f"[Remotive error] {e}")
- 
-    # 2. ADZUNA — free key from developer.adzuna.com
-    if ADZUNA_ID and ADZUNA_KEY:
-        try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                for niche in niche_list[:2]:
-                    r = await client.get(
-                        f"https://api.adzuna.com/v1/api/jobs/us/search/1"
-                        f"?app_id={ADZUNA_ID}&app_key={ADZUNA_KEY}"
-                        f"&results_per_page=10&what={niche.replace(' ','%20')}"
-                        f"&content-type=application/json"
-                    )
-                    if r.status_code == 200:
-                        for j in r.json().get("results", []):
-                            sal = ""
-                            if j.get("salary_min") and j.get("salary_max"):
-                                sal = f"${int(j['salary_min']):,} – ${int(j['salary_max']):,}"
-                            all_jobs.append({
-                                "id":          str(j.get("id")),
-                                "title":       j.get("title", ""),
-                                "company":     j.get("company", {}).get("display_name", ""),
-                                "source":      "Adzuna",
-                                "location":    j.get("location", {}).get("display_name", "Remote"),
-                                "type":        "Full-time",
-                                "salary":      sal or "Not listed",
-                                "description": (j.get("description", "")[:300] + "...").strip(),
-                                "url":         j.get("redirect_url", ""),
-                                "applyEmail":  "",
-                                "postedDate":  j.get("created", "")[:10],
-                                "skills":      [],
-                                "badge":       "new",
-                                "real":        True,
-                            })
-        except Exception as e:
-            print(f"[Adzuna error] {e}")
- 
-    # Deduplicate
-    seen, unique = set(), []
-    for j in all_jobs:
-        key = f"{j['title'].lower()}|{j['company'].lower()}"
-        if key not in seen:
-            seen.add(key)
-            unique.append(j)
- 
-    # Score against niches
-    def score(job):
-        text = (job["title"] + " " + job["description"] + " " + " ".join(job.get("skills",[]))).lower()
-        s = 50
-        for n in niche_list:
-            words = n.split()
-            if all(w in text for w in words): s += 30
-            elif any(w in text for w in words): s += 15
-        if job.get("salary") and job["salary"] != "Not listed": s += 5
-        if job.get("postedDate", "") >= "2026-04": s += 8
-        return min(s, 99)
- 
-    for j in unique:
-        j["match"] = score(j)
-        j["badge"] = "hot" if j["match"] >= 85 else "featured" if j["match"] >= 70 else "new"
- 
-    unique.sort(key=lambda x: x["match"], reverse=True)
- 
-    return JSONResponse({
-        "jobs": unique[:15],
-        "total": len(unique),
-        "sources": {
-            "remotive": sum(1 for j in unique[:15] if j["source"] == "Remotive"),
-            "adzuna":   sum(1 for j in unique[:15] if j["source"] == "Adzuna"),
-        }
-    })
- 
- 
-# ================================================================
-# /api/parse-cv — upload PDF, GPT extracts structured profile
-# ================================================================
-@app.post("/api/parse-cv", dependencies=[Depends(require_legacy)])
-async def parse_cv(request: Request):
-    # Auth + size checks run BEFORE the body is read (no File() param, so FastAPI doesn't parse it).
-    require_admin(request)
-    _require_content_length(request, _MAX_UPLOAD_BYTES)
-    form = await request.form(max_files=1, max_fields=5)
-    tmp_path = None
-    try:
-        file = form.get("file")
-        if not file or not hasattr(file, "read"):
-            return JSONResponse({"error": "Upload a PDF as 'file'"}, status_code=400)
-        if not (file.filename or "").lower().endswith(".pdf"):
-            return JSONResponse({"error": "Only PDF files supported"}, status_code=400)
-        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-            tmp_path = tmp.name
-            await _copy_upload(file, tmp, _MAX_UPLOAD_BYTES)
-
-        def _extract(path: str) -> str:
-            import pdfplumber
-            out = ""
-            with pdfplumber.open(path) as pdf:
-                for page in pdf.pages:
-                    out += (page.extract_text() or "") + "\n"
-            return out
-
-        try:
-            text = await run_in_threadpool(_extract, tmp_path)
-        except Exception:
-            logger.exception("parse-cv: PDF read error")
-            return JSONResponse({"error": "Could not read this PDF"}, status_code=400)
-    finally:
-        await form.close()
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-
-    if not text.strip():
-        return JSONResponse({"error": "Could not extract text from PDF"}, status_code=400)
- 
-    prompt = f"""Extract structured info from this CV. Return ONLY valid JSON, no markdown:
-{{
-  "name": "full name",
-  "email": "email or empty string",
-  "role": "current or most recent job title",
-  "linkedin": "linkedin url or empty string",
-  "skills": "comma separated top 10 technical skills",
-  "bio": "2-sentence professional summary",
-  "projects": "comma separated key projects max 5",
-  "experience_years": "number as string",
-  "education": "degree and institution"
-}}
-CV:
-{text[:4000]}"""
- 
-    try:
-        resp = await openai_client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=600,
-            temperature=0.2,
-        )
-        raw = resp.choices[0].message.content or ""
-        s, e = raw.find("{"), raw.rfind("}")
-        return JSONResponse({"profile": json.loads(raw[s:e+1]), "cv_text": text[:2000]})
-    except Exception:
-        logger.exception("parse-cv: AI parse failed")
-        return JSONResponse({"error": "Could not parse this CV"}, status_code=500)
- 
- 
-# ================================================================
-# /api/extract-email — fetch job page, GPT extracts apply email
-# ================================================================
-@app.get("/api/extract-email", dependencies=[Depends(require_legacy)])
-async def extract_email(request: Request, url: str = ""):
-    require_admin(request)
-    if openai_client is None:
-        return JSONResponse({"email": "", "error": "AI not configured"})
-    if not url.startswith(("http://", "https://")):
-        return JSONResponse({"email": ""})
-    """
-    Fetches the job posting page and uses GPT to extract
-    any apply/contact email address from the HTML content.
-    Returns {"email": "found@email.com"} or {"email": ""}
-    """
-    if not url:
-        return JSONResponse({"email": ""})
- 
-    # Fetch the job page (SSRF-safe: public hosts only, redirects re-checked, 2 MB cap)
-    r = await run_in_threadpool(safe_fetch, url, 2_000_000, 12.0, 3, None,
-                                {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
-    if r is None:
-        return JSONResponse({"email": "", "error": "Could not fetch that page"})
-    html = r.text
- 
-    # Strip HTML tags — keep only visible text
-    import re
-    text = re.sub(r'<[^>]+>', ' ', html)
-    text = re.sub(r'\s+', ' ', text).strip()
- 
-    # Quick regex pass first — fast and free
-    email_pattern = re.findall(r'[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}', text)
-    # Filter out common non-apply emails
-    exclude = ['sentry', 'noreply', 'no-reply', 'example', 'placeholder', 'wixpress',
-               '.png', '.jpg', 'support@', 'info@lever', 'info@greenhouse']
-    candidates = [e for e in email_pattern if not any(x in e.lower() for x in exclude)]
- 
-    if candidates:
-        # Return the first clean candidate directly — no GPT needed
-        return JSONResponse({"email": candidates[0], "all": candidates[:5], "method": "regex"})
- 
-    # No email found via regex — try GPT on page text
-    try:
-        prompt = f"""Look at this job posting page text and find any email address for applying or contacting about the job.
-Return ONLY valid JSON: {{"email": "found@email.com"}} or {{"email": ""}} if none found.
-Do not invent or guess emails. Only return real emails visible in the text.
- 
-Page text (first 2000 chars):
-{text[:2000]}"""
- 
-        resp = await openai_client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=80,
-            temperature=0,
-        )
-        raw = resp.choices[0].message.content or ""
-        s, e = raw.find("{"), raw.rfind("}")
-        result = json.loads(raw[s:e+1])
-        result["method"] = "gpt"
-        return JSONResponse(result)
-    except Exception:
-        logger.exception("extract-email: AI step failed")
-        return JSONResponse({"email": "", "error": "Could not read an email from that page"})
- 
- 
-# ================================================================
-# /api/ai-proxy — cover email + CV summary generation (unchanged)
-# ================================================================
-AI_PROXY_MODELS = {m.strip() for m in os.getenv("AI_PROXY_MODELS", "gpt-4o-mini").split(",") if m.strip()}
-AI_PROXY_MAX_TOKENS = 2000
-
-
-@app.post("/api/ai-proxy", dependencies=[Depends(require_legacy)])
-async def ai_proxy(request: Request, api_key: str = Security(verify_api_key)):
-    require_admin(request)
-    if openai_client is None:
-        return JSONResponse({"error": "AI not configured"}, status_code=503)
-    # Was open to the whole internet: anyone could spend the OpenAI balance.
-    try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            return JSONResponse({"error": "Send a JSON object"}, status_code=400)
-        model = body.get("model") or "gpt-4o-mini"
-        if model not in AI_PROXY_MODELS:          # caller can't pick an expensive model
-            model = "gpt-4o-mini" if "gpt-4o-mini" in AI_PROXY_MODELS or not AI_PROXY_MODELS else sorted(AI_PROXY_MODELS)[0]
-        try:
-            max_tokens = int(body.get("max_tokens") or AI_PROXY_MAX_TOKENS)
-        except (TypeError, ValueError):
-            max_tokens = AI_PROXY_MAX_TOKENS
-        max_tokens = max(1, min(max_tokens, AI_PROXY_MAX_TOKENS))
-        try:
-            temperature = float(body.get("temperature", 0.7))
-        except (TypeError, ValueError):
-            temperature = 0.7
-        messages = body.get("messages", [])
-        if not isinstance(messages, list):
-            return JSONResponse({"error": "messages must be a list"}, status_code=400)
-        resp = await openai_client.chat.completions.create(
-            model       = model,
-            messages    = messages,
-            max_tokens  = max_tokens,
-            temperature = max(0.0, min(temperature, 1.5)),
-        )
-        return JSONResponse({"content": resp.choices[0].message.content or ""})
-    except Exception:
-        logger.exception("ai-proxy failed")
-        return JSONResponse({"error": "AI request failed"}, status_code=500)
- 
- 
-# ================================================================
-# /jobs — serves job_hunt.html
-# ================================================================
-@app.get("/jobs", response_class=HTMLResponse, dependencies=[Depends(require_legacy)])
-async def job_hunt_ui(request: Request):
-    require_admin(request)
-    path = os.getenv("JOB_HUNT_HTML", r"F:\profitscout\job_hunt.html")
-    if not os.path.exists(path):
-        return HTMLResponse("<h2>job_hunt.html not found</h2>", status_code=404)
-    with open(path, "r", encoding="utf-8") as f:
-        return HTMLResponse(f.read())
- 
 
  # ─── Daily Blog Autopilot Endpoint ───────────────────────────────
 @app.post("/run-autopilot", dependencies=[Depends(require_legacy)])

@@ -254,10 +254,6 @@ def margin_range(margins: list) -> Optional[dict]:
     return {"low": lo, "high": hi, "label": margin_label(mid), "text": f"{lo}–{hi}%"}
 
 
-def similar_score(c: dict) -> float:
-    return float(c.get("gmv_total") or 0)
-
-
 def leaf_category(cat: Optional[str]) -> str:
     parts = [s.strip() for s in str(cat or "").split(">") if s.strip()]
     return parts[-1] if parts else ""

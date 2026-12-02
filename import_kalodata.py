@@ -462,11 +462,6 @@ def only_columns(records, have, table, log, warnings):
     return [{k: v for k, v in r.items() if k in have} for r in records]
 
 
-def growth_from_history(sb: Client, pid: str, end: str, days: int):
-    """Previous snapshot with the same window length, or None (one product; see history_for)."""
-    return history_for(sb, [pid], end, days).get(pid)
-
-
 def history_for(sb: Client, pids, end: str, days: int, max_gap_days: int | None = None):
     """{pid: previous snapshot} for products whose export ends on `end` with a `days` window.
     Only a snapshot that ended within max(7, days) days before `end` counts: comparing today's

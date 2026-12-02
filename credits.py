@@ -187,12 +187,6 @@ def user_from_request(request) -> Optional[AuthUser]:
     return out
 
 
-def email_from_request(request) -> Optional[str]:
-    """Return the signed-in user's email (lowercased) from the Supabase JWT, or None."""
-    u = user_from_request(request)
-    return u.email if u else None
-
-
 def plan_for(user_email: Optional[str]) -> str:
     if not user_email:
         return "free"
