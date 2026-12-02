@@ -677,7 +677,7 @@ def import_products(paths, dry_run=False, rehost=False, deactivate=False, log=pr
             p.pop("shop_name", None)                 # unknown: don't blank a stored shop name
         if not p.get("thumbnail_url"):
             p.pop("thumbnail_url", None)             # no image in this export: keep the stored one
-        if rehost and p["thumbnail_url"]:
+        if rehost and p.get("thumbnail_url"):     # rows without an image are skipped, not a KeyError
             url = rehost_image(sb, p["tiktok_product_id"], p["thumbnail_url"], log=log)
             if url:
                 p["image_storage_url"] = url

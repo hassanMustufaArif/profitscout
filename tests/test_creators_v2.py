@@ -118,7 +118,9 @@ def test_write_db_fills_nulls_and_links(tmp_path):
     stats = fpc.write_outputs(str(tmp_path), {"items": ACTOR_ITEMS}, rows, "T")
     assert stats["with_email"] == 2 and (tmp_path / "seed.sql").read_text().count("coalesce(creators.") > 0
     header = (tmp_path / "product_creators.csv").read_text().splitlines()[0]
-    assert header == ",".join(fpc.PRODUCT_CREATOR_COLS)
+    assert header == ",".join(fpc.ARTIFACT_CSV_COLS) and "email" not in header     # the CI artifact has no PII
+    csv_text = (tmp_path / "product_creators.csv").read_text()
+    assert "alice@gmail.com" not in csv_text and "bob@agency.co" not in csv_text
 
 
 def test_masks():
@@ -165,7 +167,7 @@ def test_flags_off_nothing_changes():
     DB.add_user("f", "free@example.com")
     r = client.get("/products", headers=H("f")).json()
     assert all("gmv_locked" not in p for p in r["products"]) and r["products"][9]["gmv_7d"] == rows[9]["gmv_7d"]
-    assert "total_available" not in r
+    assert r["features"] == {"free_blur": False, "creators_v2": False} and r["total_available"] == 10
     assert client.get(f"/products/{rows[0]['id']}/creators", headers=H("f")).status_code == 404
     assert client.get(f"/products/{rows[0]['id']}/suppliers-teaser", headers=H("f")).status_code == 404
 
@@ -177,7 +179,8 @@ def test_free_sees_gmv_on_top3_only_and_values_are_not_sent(monkeypatch):
     DB.add_user("f", "free@example.com")
     r = client.get("/products", headers=H("f")).json()
     ps = r["products"]
-    assert len(ps) == 10 and r["gmv_visible"] == 3 and r["total_available"] == 12
+    assert len(ps) == 10 and r["gmv_visible"] == 3 and r["total_available"] == 10 and r["catalogue_total"] == 12
+    assert r["limits"] == {"free_limit": 10, "gmv_visible": 3} and r["features"]["free_blur"] is True
     for p in ps[:3]:
         assert p["gmv_locked"] is False and p["gmv_7d"] is not None
     for p in ps[3:]:
@@ -436,8 +439,9 @@ def test_unlock_checkout_unconfigured_is_503(monkeypatch):
 def test_creators_tab_free_masks_email_with_total(monkeypatch):
     DB.tables["creators"] = [{"id": i, "tiktok_handle": f"h{i}", "gmv_total": 100 - i,
                               "contact_email": "jane@gmail.com" if i < 4 else None} for i in range(25)]
-    r = client.get("/creators", headers=H()).json()                    # flag off: as before
-    assert "email_masked" not in r["creators"][0] and "total_available" not in r
+    r = client.get("/creators", headers=H()).json()                    # flag off: still locked (2026-12-03)
+    assert r["creators"][0]["email_masked"] == "j***@gmail.com" and "total_available" not in r
+    assert "jane@gmail.com" not in json.dumps(r) and r["creators"][0]["tiktok_handle"] == "h••"
     main._free_cache.clear()
     on(monkeypatch)
     r = client.get("/creators", headers=H()).json()

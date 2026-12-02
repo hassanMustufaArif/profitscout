@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 from typing import Optional
 
 
@@ -125,20 +124,42 @@ def gmv_bucket(v) -> Optional[str]:
 
 # ---------------------------------------------------------------- products: GMV blur
 FREE_GMV_VISIBLE = 3
-# Keys that reveal revenue directly or via units x price. Growth % is kept: it's the signal.
-_REVENUE_KEY = re.compile(r"(gmv|revenue|units|sold|ad_spend|sales)", re.I)
-_KEEP_KEYS = {"gmv_growth_pct", "gmv_7d_estimated", "window_days"}
+
+# Allow-list (2026-12-03): a blurred row keeps ONLY these columns; every other key is sent as null.
+# A deny-list failed open whenever the importer added a column, and the inputs of the momentum score
+# (creator_count, creator_conversion_pct, rating, ...) plus the exact score let anyone solve for
+# revenue within ~7%. Add a column here only if it cannot reveal revenue, units or the score.
+PRODUCT_FREE_COLUMNS = frozenset({
+    "id", "tiktok_product_id", "product_name", "category", "tiktok_price", "price_min", "price_max",
+    "thumbnail_url", "image_storage_url", "tiktok_product_url", "shop_name", "trend_phase",
+    "gmv_growth_pct", "growth_source", "launch_date", "data_start_date", "data_end_date", "window_days",
+    "gmv_7d_estimated", "commission_rate", "is_active", "first_seen_at", "created_at", "scraped_at",
+    "virality_band",
+})
+
+# Score bands: the same cut points as /products/tier (hot 80+, rising 65-79, watch 50-64, pass <50).
+_BANDS = [(80, "80+"), (65, "65-79"), (50, "50-64")]
+
+
+def virality_band(score) -> Optional[str]:
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return None
+    for floor, label in _BANDS:
+        if s >= floor:
+            return label
+    return "<50"
 
 
 def blur_product(p: dict) -> dict:
-    """Copy of a product row with every revenue/units value removed and a coarse bucket added."""
-    out = dict(p)
+    """Copy of a product row for a locked (Free) view: only PRODUCT_FREE_COLUMNS keep their value, the
+    exact virality_score becomes a band, revenue becomes a coarse bucket."""
     rev = p.get("revenue_window") if p.get("revenue_window") is not None else p.get("gmv_7d")
-    for k in list(out):
-        if k in _KEEP_KEYS:
-            continue
-        if _REVENUE_KEY.search(k):
-            out[k] = None
+    band = p.get("virality_band") or virality_band(p.get("virality_score"))
+    out = {k: (v if k in PRODUCT_FREE_COLUMNS else None) for k, v in p.items()}
+    out["virality_score"] = None
+    out["virality_band"] = band
     out["gmv_locked"] = True
     out["gmv_bucket"] = gmv_bucket(rev)
     return out
@@ -151,7 +172,7 @@ def blur_list(rows: list, visible: int = FREE_GMV_VISIBLE, unlocked_ids: set | N
     out = []
     for i, r in enumerate(rows):
         if i < visible or str(r.get("id")) in unlocked_ids:
-            out.append(dict(r, gmv_locked=False))
+            out.append(dict(r, gmv_locked=False, virality_band=r.get("virality_band") or virality_band(r.get("virality_score"))))
         else:
             out.append(blur_product(r))
     return out
@@ -177,6 +198,31 @@ def lock_creator(c: dict, partial: bool) -> dict:
             "promo_videos": c.get("promo_videos"),
         })
     return base
+
+
+# Kalodata aggregate columns of the global /creators list that identify nobody (no handle, name, link
+# or contact). Everything else in a creators row is dropped for Free.
+CREATOR_LIST_FREE_COLUMNS = ("id", "creator_type", "niche", "category", "engagement_rate", "avg_views",
+                             "gmv_total", "video_gmv", "live_gmv", "products_promoted", "product_count",
+                             "conversion_rate", "data_end_date")
+
+
+def lock_list_creator(row: dict, partial: bool) -> dict:
+    """Free view of one row of the global /creators list (creators table). Same rules as the per-product
+    list (lock_creator): the first rows get a masked handle / rounded followers / masked email, the rest
+    only "has an email". tiktok_handle, username, creator_name, profile_url, tiktok_url, best_video_url
+    and contact_email are never sent unmasked."""
+    email = row.get("contact_email")
+    email = email if email and email != "null" else None
+    handle = str(row.get("tiktok_handle") or row.get("username") or "").strip().lstrip("@")
+    locked = lock_creator({"handle": handle, "email": email, "followers": row.get("followers"),
+                           "promo_views": row.get("avg_views")}, partial)
+    out = {k: row.get(k) for k in CREATOR_LIST_FREE_COLUMNS if k in row}
+    out.update(locked)
+    out.update({"tiktok_handle": locked["handle"], "username": locked["handle"], "creator_name": None,
+                "tiktok_url": None, "contact_locked": True})
+    out.pop("match", None)
+    return out
 
 
 def open_creator(c: dict) -> dict:

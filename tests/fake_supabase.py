@@ -138,8 +138,10 @@ class Query:
         self.op, self.payload = "insert", row
         return self
 
-    def upsert(self, rows, on_conflict=None):
+    def upsert(self, rows, on_conflict=None, ignore_duplicates=False):
         self.op, self.payload, self.on_conflict = "upsert", rows, on_conflict
+        self.ignore_duplicates = ignore_duplicates
+        self.db.upserts.append((self.table, on_conflict, ignore_duplicates))
         return self
 
     def update(self, vals):
@@ -167,13 +169,17 @@ class Query:
         if self.op == "upsert":
             new = self.payload if isinstance(self.payload, list) else [self.payload]
             keys = [k.strip() for k in (self.on_conflict or "id").split(",")]
+            written = []
             for r in new:
                 cur = next((x for x in rows if all(x.get(k) == r.get(k) for k in keys)), None)
                 if cur is not None:
+                    if getattr(self, "ignore_duplicates", False):
+                        continue                      # ON CONFLICT DO NOTHING: not returned
                     cur.update(copy.deepcopy(r))
                 else:
                     rows.append(copy.deepcopy(r))
-            return Result(copy.deepcopy(new))
+                written.append(r)
+            return Result(copy.deepcopy(written))
         match = [r for r in rows if all(f(r) for f in self.filters)]
         if self.op == "update":
             for r in match:
@@ -210,6 +216,8 @@ class RPC:
 
     def execute(self):
         self.db.rpc_calls.append((self.name, dict(self.params)))
+        if self.name in self.db.fail_rpcs:
+            raise Exception(f"function {self.name} failed")
         fn = getattr(self.db, "rpc_" + self.name, None)
         if fn is None:
             raise Exception(f"function {self.name} does not exist")
@@ -252,6 +260,9 @@ class FakeDB:
         self.auth_calls = 0
         self.consumed = []
         self.max_rows = None
+        self.upserts = []
+        self.usage = {}
+        self.fail_rpcs = set()
 
     def add_user(self, token, email, confirmed=True, plan="free", uid=None, users_row=True):
         u = FakeUser(id=uid or str(uuid.uuid4()), email=email,
@@ -269,6 +280,13 @@ class FakeDB:
     def rpc_consume_credit(self, p_email, p_product_id, p_platform, p_mode):
         self.consumed.append((p_email, p_product_id, p_platform))
         return {"allowed": True, "charged": True, "credits_total": 5, "credits_used": 1}
+
+    def rpc_consume_usage(self, p_user_id, p_kind, p_amount, p_cap):
+        key = (p_user_id, p_kind)
+        old = self.usage.get(key, 0)
+        grant = min(max(p_amount, 0), max(p_cap - old, 0))
+        self.usage[key] = old + grant
+        return {"granted": grant, "used": old + grant, "cap": p_cap, "resets_at": "2026-12-04T00:00:00Z"}
 
     def rpc_refund_credit(self, p_email, p_product_id, p_platform):
         return None

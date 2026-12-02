@@ -71,14 +71,18 @@ def test_unconfirmed_admin_email_is_not_admin():
 def test_admin_plan_never_touches_billing():
     DB.add_user("boss", "boss@example.com", plan="free")
     me = client.get("/me", headers=H("boss")).json()
-    assert me == {"signed_in": True, "plan": "ultimate", "billing_plan": "free", "admin": True}
+    core = {k: me[k] for k in ("signed_in", "plan", "billing_plan", "admin")}
+    assert core == {"signed_in": True, "plan": "ultimate", "billing_plan": "free", "admin": True}
+    assert set(me) >= {"features", "limits", "offers"}          # contract 2026-12-03 (additive)
     assert DB.tables["users"][0]["plan"] == "free"           # nothing written back
     assert not any(c for c in DB.rpc_calls if "start_credit_period" in str(c))
 
 
 def test_me_for_normal_and_signed_out_users():
     DB.add_user("p", "pro@example.com", plan="Pro ")
-    assert client.get("/me", headers=H("p")).json() == {"signed_in": True, "plan": "pro", "billing_plan": "pro", "admin": False}
+    me = client.get("/me", headers=H("p")).json()
+    assert {k: me[k] for k in ("signed_in", "plan", "billing_plan", "admin")} == \
+        {"signed_in": True, "plan": "pro", "billing_plan": "pro", "admin": False}
     assert client.get("/me", headers=H()).json()["plan"] == "free"
 
 

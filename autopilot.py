@@ -27,7 +27,7 @@ GHOST_ADMIN_API_KEY = os.getenv("GHOST_ADMIN_API_KEY")
 GHOST_URL           = os.getenv("GHOST_URL", "https://blog.tikprofitpro.shop")
 UNSPLASH_ACCESS_KEY = os.getenv("UNSPLASH_ACCESS_KEY")
 INDEXNOW_KEY        = os.getenv("INDEXNOW_KEY", "tikprofitpro2026xK9mN3")
-GROQ_MODEL=openai/gpt-oss-120b
+GROQ_MODEL          = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
 KEYWORDS = [
     "how to find trending products on TikTok Shop USA 2026",
@@ -116,6 +116,19 @@ def format_products_for_prompt(products):
     return "\n".join(lines)
 
 
+def groq_payload(prompt):
+    body = {
+        "model":       GROQ_MODEL,
+        "messages":    [{"role": "user", "content": prompt}],
+        "max_tokens":  4000,
+        "temperature": 0.7,
+    }
+    if GROQ_MODEL.startswith("openai/gpt-oss"):
+        # reasoning model: short, hidden reasoning so the 4000 tokens go to the post itself
+        body.update({"reasoning_effort": "low", "include_reasoning": False})
+    return body
+
+
 def generate_blog_post(keyword, products):
     products_text = format_products_for_prompt(products)
     int_link = random.choice(INTERNAL_LINKS)
@@ -167,12 +180,7 @@ def generate_blog_post(keyword, products):
                     "Authorization": "Bearer " + GROQ_API_KEY,
                     "Content-Type":  "application/json",
                 },
-                json={
-                    "model":       GROQ_MODEL,
-                    "messages":    [{"role": "user", "content": prompt}],
-                    "max_tokens":  4000,
-                    "temperature": 0.7,
-                },
+                json=groq_payload(prompt),
                 timeout=60
             )
             print("  Groq status: " + str(res.status_code))
