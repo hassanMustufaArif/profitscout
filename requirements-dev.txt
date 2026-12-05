@@ -1,0 +1,2 @@
+# Test-only dependencies (CI: .github/workflows/tests.yml). Not installed on Render.
+pytest==9.2.0

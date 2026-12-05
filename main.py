@@ -6,26 +6,25 @@ API Docs:  http://127.0.0.1:8000/docs  (only when ENABLE_DOCS=true)
 """
 from fastapi.responses import PlainTextResponse
 import os
+import re
 import httpx
 import jwt
 import time
 from fastapi import APIRouter
-from fastapi import Request, UploadFile, File
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi import FastAPI, HTTPException, Query, Security, Request
 from datetime import datetime, timezone, timedelta
 from fastapi.security.api_key import APIKeyHeader
 from pydantic import BaseModel
-from supplier_engine import find_suppliers, find_suppliers_by_platform, initialize_credits
+from supplier_engine import find_suppliers_by_platform
 import credits as credits_v2
 import billing_diag
 from db_paging import fetch_all, count_exact
 from fastapi.middleware.cors import CORSMiddleware
 from apscheduler.schedulers.background import BackgroundScheduler
-from openai import AsyncOpenAI
 from supabase import create_client, Client, ClientOptions
 from dotenv import load_dotenv
-from typing import Optional
+from typing import Literal, Optional
 import hmac
 import hashlib
 import json
@@ -40,7 +39,7 @@ from limits import parse as _parse_limit
 from limits.storage import MemoryStorage
 from limits.strategies import MovingWindowRateLimiter
 from security import (normalize_plan, is_paid, normalize_email, email_hash, parse_uuid,
-                      client_ip, safe_fetch, is_http_url)
+                      client_ip, is_http_url)
 from supplier_engine import SUPPLIER_PUBLIC_COLUMNS, public_supplier
 import creators_v2 as cv2
 from journey import build_router, log_event
@@ -49,19 +48,21 @@ from journey import build_router, log_event
 
 load_dotenv()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 from openai import OpenAI as _SyncOpenAI
 openai_sync_client = _SyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-ADZUNA_ID  = os.environ.get("ADZUNA_APP_ID", "")
-ADZUNA_KEY = os.environ.get("ADZUNA_APP_KEY", "")
+# One Groq model for every text generation (listing tool, legacy blog route, autopilot). Text-only:
+# openai/gpt-oss-120b replaced the shut-down llama-4-scout / llama-3.3-70b defaults.
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+OPENAI_FALLBACK_MODEL = os.getenv("OPENAI_FALLBACK_MODEL", "gpt-4o-mini")
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 class GenerateListingRequest(BaseModel):
     product_name: str
     price: float
     category: str = ""
-    product_id: Optional[str] = None   # preferred: the server looks up the product's own image
-    image_url: str = ""                # legacy: ignored when product_id is given
+    product_id: Optional[str] = None   # accepted for compatibility; ignored (text-only generation)
+    image_url: str = ""                # accepted for compatibility; ignored (never fetched)
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
@@ -173,6 +174,66 @@ async def _rate_limited(request: Request, exc: RateLimitExceeded):
                          "code": "rate_limited"}, status_code=429)
 
 
+# ------------------------------------------------------------------------------
+# Per-user daily quotas (Postgres: usage_counters + consume_usage(), migration 20261203_remediation.sql).
+# One counter per (user, UTC day, kind), incremented atomically in SQL, so it holds across workers/restarts.
+#   creators          rows of the global /creators list a paid user receives per day   (CREATORS_DAILY_CAP)
+#   product_creators  /products/{id}/creators full lists opened per day                (PRODUCT_CREATORS_DAILY_CAP)
+# A cap of 0 turns that quota off. Admins are never counted.
+# FAIL-OPEN on purpose: if the RPC errors (DB hiccup, migration not run yet) the request is served and an
+# ERROR is logged, so an outage never blocks a paying user. The IP/user rate limits still apply.
+# ------------------------------------------------------------------------------
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+CREATORS_DAILY_CAP = _env_int("CREATORS_DAILY_CAP", 500)
+PRODUCT_CREATORS_DAILY_CAP = _env_int("PRODUCT_CREATORS_DAILY_CAP", 100)
+CREATORS_MAX_OFFSET = _env_int("CREATORS_MAX_OFFSET", 2000)
+
+
+class DailyLimitExceeded(Exception):
+    def __init__(self, limit: int, resets_at: str):
+        super().__init__("daily_limit")
+        self.limit, self.resets_at = limit, resets_at
+
+
+@app.exception_handler(DailyLimitExceeded)
+async def _daily_limited(request: Request, exc: DailyLimitExceeded):
+    return JSONResponse({"detail": "daily_limit", "limit": exc.limit, "resets_at": exc.resets_at}, status_code=429)
+
+
+def _next_utc_midnight() -> str:
+    now = datetime.now(timezone.utc)
+    return (now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).isoformat()
+
+
+def consume_daily_quota(user, kind: str, amount: int, cap: int) -> tuple[int, Optional[int]]:
+    """(granted, used_today). granted <= amount; raises DailyLimitExceeded when nothing is left.
+    Fail-open (granted = amount, used = None) when the quota store is unavailable."""
+    if amount <= 0 or cap <= 0 or user is None or is_admin(user):
+        return amount, None
+    try:
+        data = supabase.rpc("consume_usage", {"p_user_id": user.id, "p_kind": kind, "p_amount": int(amount),
+                                              "p_cap": int(cap)}).execute().data
+        if isinstance(data, list):
+            data = data[0] if data else None
+        granted = int(data["granted"])
+        used = int(data["used"])
+    except Exception:
+        logger.error("usage quota (%s) unavailable; serving the request (fail-open). "
+                     "Run supabase/migrations/20261203_remediation.sql", kind, exc_info=True)
+        return amount, None
+    if granted <= 0:
+        resets = str(data.get("resets_at") or "") or _next_utc_midnight()
+        logger.info("daily %s limit reached for user %s (%s)", kind, user.id, cap)
+        raise DailyLimitExceeded(cap, resets)
+    return granted, used
+
+
 def scheduled_autopilot():
     try:
         from autopilot import run
@@ -236,13 +297,6 @@ SUPPLIER_KEEP = int(os.getenv("SOURCING_KEEP_TOP", "3"))
 UPGRADE_MESSAGE = "This product is part of the Pro catalogue. Upgrade to Pro to see it."
 
 
-def gate_list(plan: str, limit: int, offset: int) -> tuple[int, int]:
-    """Kept for compatibility. Unpaid callers no longer reach a filtered query at all (see free_top_*)."""
-    if not is_paid(plan):
-        return min(limit, FREE_PRODUCT_LIMIT), 0
-    return limit, offset
-
-
 ADMIN_PLAN = "ultimate"
 
 
@@ -284,14 +338,6 @@ def get_user_plan(request: Request) -> str:
     # ran on every list page (5 parallel /products calls per Products load). /credits and
     # consume_credit() both create / roll over the credit row themselves.
     return access_plan(user, _db_plan(user.email))
-
-
-def ensure_user_credits(user_email: str, plan: str):
-    """Create/roll over the credit row. Plan comes from users.plan inside the DB function."""
-    try:
-        credits_v2.get_balance(user_email)
-    except Exception:
-        logger.warning("ensure_user_credits failed for user %s", email_hash(user_email))
 
 
 # ------------------------------------------------------------------------------
@@ -344,6 +390,7 @@ def present_product(p: dict) -> dict:
     except (TypeError, ValueError):
         out["revenue_per_day"] = None
     out["gmv_7d_estimated"] = bool(w) and isinstance(w, (int, float)) and 0 < w < 7
+    out["virality_band"] = cv2.virality_band(p.get("virality_score"))
     return out
 
 
@@ -397,6 +444,22 @@ def _cached(key, loader, ttl: int):
     return val
 
 
+_single_flight_locks: dict = {}
+
+
+def _cached_single_flight(key, loader, ttl: int):
+    """_cached, but concurrent cold requests for the same key wait for ONE loader run instead of all
+    recomputing it (the /stats stampede after every deploy / import)."""
+    now = time.time()
+    with _free_cache_lock:
+        hit = _free_cache.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+        lock = _single_flight_locks.setdefault(key, threading.Lock())
+    with lock:
+        return _cached(key, loader, ttl)
+
+
 def clear_list_caches() -> None:
     with _free_cache_lock:
         _free_cache.clear()
@@ -410,6 +473,66 @@ def _order_products(q):
              .order("id"))
 
 
+# ------------------------------------------------------------------------------
+# List sort / launch filter (2026-12-03). The client picks a sort KEY; the column comes from this
+# dict, never from the request. Every sort puts nulls last and breaks ties by id so pages are stable.
+# ------------------------------------------------------------------------------
+SORT_COLUMNS = {
+    "virality_score": "virality_score",
+    "gmv_7d":         "gmv_7d",
+    "growth":         "gmv_growth_pct",
+    "launch_date":    "launch_date",
+}
+SortKey = Literal["virality_score", "gmv_7d", "growth", "launch_date"]
+SortDir = Literal["asc", "desc"]
+# Free never sorts by revenue: the order of the blurred rows would give their hidden GMV ranking away.
+FREE_SORT_KEYS = frozenset({"virality_score", "growth", "launch_date"})
+
+
+def _launch_cutoff(days: int) -> str:
+    return (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()
+
+
+def _order_list(q, sort: Optional[str], direction: str):
+    """Paid list order: the whitelisted column (nulls last) then id, or the default order when no sort."""
+    col = SORT_COLUMNS.get(sort or "")
+    if not col:
+        return _order_products(q)
+    return q.order(col, desc=(direction != "asc"), nullsfirst=False).order("id")
+
+
+def _apply_launch_filter(q, launched_within: Optional[int]):
+    # gte excludes NULL launch_date rows, as intended.
+    return q.gte("launch_date", _launch_cutoff(launched_within)) if launched_within else q
+
+
+def _free_sort_filter(view: list, originals: list, sort: Optional[str], direction: str,
+                      launched_within: Optional[int]) -> list:
+    """Free list: filter / sort ONLY inside the fixed top 10, in Python. `view` is the (possibly blurred)
+    list in default order, so which rows are unblurred never depends on the sort; keys are read from
+    the unblurred `originals` (blurred rows carry no score). sort=gmv_7d is ignored for Free."""
+    by_id = {str(o.get("id")): o for o in originals}
+    rows = list(view)
+    if launched_within:
+        cutoff = _launch_cutoff(launched_within)
+        rows = [r for r in rows
+                if by_id.get(str(r.get("id")), {}).get("launch_date")
+                and str(by_id[str(r.get("id"))]["launch_date"])[:10] >= cutoff]
+    col = SORT_COLUMNS.get(sort or "") if sort in FREE_SORT_KEYS else None
+    if not col:
+        return rows
+
+    def val(r):
+        return by_id.get(str(r.get("id")), {}).get(col)
+
+    rows.sort(key=lambda r: str(r.get("id")))
+    have = [r for r in rows if val(r) is not None]
+    none = [r for r in rows if val(r) is None]
+    key = (lambda r: str(val(r))[:10]) if col == "launch_date" else (lambda r: float(val(r)))
+    have.sort(key=key, reverse=(direction != "asc"))          # stable: id stays the tie-breaker
+    return have + none
+
+
 def free_top_products() -> list:
     return present_products(_cached_top("products", lambda: (
         _order_products(supabase.table("tiktok_products").select("*")
@@ -421,20 +544,29 @@ def free_top_product_ids() -> set:
     return {str(p.get("id")) for p in free_top_products()}
 
 
+FREE_CREATOR_TEASER_ROWS = 2
+
+
 def free_top_creators() -> list:
     rows = _cached_top("creators", lambda: (
         supabase.table("creators").select("*")
         .order("gmv_total", desc=True, nullsfirst=False).order("tiktok_handle")
         .limit(FREE_PRODUCT_LIMIT).execute().data))
-    blur = cv2.free_blur_enabled()
-    for r in rows:                      # contact details are a paid feature
-        email = r.pop("contact_email", None)
-        r["contact_locked"] = True
-        if blur:                        # "j***@gmail.com": proves a contact exists, hides it
-            email = email if email and email != "null" else None
-            r["has_email"] = bool(email)
-            r["email_masked"] = cv2.mask_email(email)
-    return rows
+    # Same lock as the per-product creators list (2026-12-03): the first FREE_CREATOR_TEASER_ROWS rows get a
+    # masked handle, rounded followers and a masked email; the rest only show whether an email exists.
+    # Handles, names, profile / TikTok / video links and contact emails are never sent to Free.
+    return [cv2.lock_list_creator(r, partial=(i < FREE_CREATOR_TEASER_ROWS)) for i, r in enumerate(rows)]
+
+
+_SHOP_MONEY_KEY = re.compile(r"(gmv|revenue|sales|units|orders|sold)", re.I)
+
+
+def lock_shop_revenue(row: dict) -> dict:
+    """Free /shops: never send a shop's money numbers (a one-product shop gives that product's revenue away).
+    Every revenue-like column is nulled, whatever the shops export adds later; only a coarse bucket is sent."""
+    out = {k: (None if _SHOP_MONEY_KEY.search(k) and k != "gmv_growth_pct" else v) for k, v in row.items()}
+    out.update(revenue_locked=True, revenue_bucket=cv2.gmv_bucket(row.get("gmv_total")))
+    return out
 
 
 def free_top_shops() -> tuple[list, Optional[int]]:
@@ -443,6 +575,40 @@ def free_top_shops() -> tuple[list, Optional[int]]:
         .order("gmv_total", desc=True, nullsfirst=False).order("shop_name")
         .limit(FREE_PRODUCT_LIMIT).execute().data))
     return rows, None
+
+# ------------------------------------------------------------------------------
+# What the UI needs to render without build-time flags (API contract 2026-12-03): the server's feature
+# flags, the Free limits and the offers, on /products, /search, /products/tier and /me.
+# ------------------------------------------------------------------------------
+PRO_PRICE_LABEL = os.getenv("PRO_PRICE_LABEL", "$39/mo")
+PRODUCTS_DEFAULT_LIMIT = 25
+
+
+def client_meta() -> dict:
+    offer = cv2.unlock_offer()
+    unlock = None
+    if cv2.free_blur_enabled() or cv2.creators_v2_enabled():
+        unlock = {"enabled": bool(offer["available"]), "price_label": offer["price_label"],
+                  "pack_size": offer["pack_size"]}
+    return {
+        "features": {"free_blur": cv2.free_blur_enabled(), "creators_v2": cv2.creators_v2_enabled()},
+        "limits": {"free_limit": FREE_PRODUCT_LIMIT, "gmv_visible": cv2.FREE_GMV_VISIBLE},
+        "offers": {"unlock": unlock, "pro_price_label": PRO_PRICE_LABEL},
+    }
+
+
+def _free_list_response(rows: list, extra: dict, plan: str, **fields) -> dict:
+    """Free / signed-out list body: the fixed top 10 (blurred when FREE_BLUR_ENABLED), total_available capped
+    at the Free limit (there is nothing to page to), catalogue_total for the "10 of N" teaser."""
+    extra = dict(extra)
+    catalogue_total = extra.pop("total_available", None)
+    out = {"success": True, **fields, "count": len(rows), "offset": 0, "limit": FREE_PRODUCT_LIMIT,
+           "plan": plan, "products": rows, **extra}
+    out["total_available"] = min(len(rows), FREE_PRODUCT_LIMIT)
+    out["catalogue_total"] = catalogue_total
+    out.update(client_meta())
+    return out
+
 
 # ==============================================================================
 # ENDPOINT 1 — Health Check
@@ -478,21 +644,25 @@ def get_products(
     min_price:   Optional[float]= Query(default=None),
     max_price:   Optional[float]= Query(default=None),
     shop_name:   Optional[str]  = Query(default=None, max_length=300, description="Exact shop name (case-insensitive)"),
-    limit:       int            = Query(default=20,  ge=1, le=100),
+    sort:        Optional[SortKey] = Query(default=None, description="virality_score | gmv_7d | growth | launch_date"),
+    dir:         SortDir        = Query(default="desc"),
+    launched_within: Optional[int] = Query(default=None, ge=1, le=3650, description="Only products launched in the last N days"),
+    limit:       int            = Query(default=PRODUCTS_DEFAULT_LIMIT, ge=1, le=100),
     offset:      int            = Query(default=0,   ge=0),
     api_key:     str            = Security(verify_api_key),
 ):
     plan = get_user_plan(request)
     try:
         if not is_paid(plan):
-            rows, extra = free_list_view(free_top_products(), request)
-            return {"success": True, "count": len(rows), "offset": 0, "limit": FREE_PRODUCT_LIMIT,
-                    "plan": plan, "products": rows, **extra}
+            top = free_top_products()
+            rows, extra = free_list_view(top, request)
+            rows = _free_sort_filter(rows, top, sort, dir, launched_within)
+            return _free_list_response(rows, extra, plan)
 
         def load():
             query = (
                 supabase.table("tiktok_products")
-                .select("*")
+                .select("*", count="exact")
                 .eq("is_active", True)
                 .gte("virality_score", min_score)
                 .lte("virality_score", max_score)
@@ -507,13 +677,16 @@ def get_products(
                 query = query.lte("tiktok_price", max_price)
             if shop_name:
                 query = query.ilike("shop_name", _like_exact(shop_name))
+            query = _apply_launch_filter(query, launched_within)
             # The stage filter runs in the DB (see _stage_filter): filtering after .range() made
             # pages shorter than `limit`, which a client reads as "last page".
-            return present_products(_order_products(query).range(offset, offset + limit - 1).execute().data)
+            # count="exact" gives total_available from the same query (served by tiktok_products_list_idx).
+            res = _order_list(query, sort, dir).range(offset, offset + limit - 1).execute()
+            return present_products(res.data), res.count
 
         key = ("paid-products", min_score, max_score, trend_phase, category, min_price, max_price, shop_name,
-               limit, offset)
-        rows = _cached(key, load, LIST_CACHE_SECONDS)
+               sort, dir if sort else None, launched_within, limit, offset)
+        rows, total = _cached(key, load, LIST_CACHE_SECONDS)
 
         return {
             "success":  True,
@@ -521,7 +694,9 @@ def get_products(
             "offset":   offset,
             "limit":    limit,
             "plan":     plan,
-            "products": rows
+            "products": rows,
+            "total_available": total if total is not None else offset + len(rows),
+            **client_meta(),
         }
 
     except Exception:
@@ -580,7 +755,7 @@ def get_product(product_id: str, request: Request, api_key: str = Security(verif
 def get_products_by_tier(
     tier:    str,
     request: Request,
-    limit:   int = Query(default=20, ge=1, le=100),
+    limit:   int = Query(default=PRODUCTS_DEFAULT_LIMIT, ge=1, le=100),
     offset:  int = Query(default=0,  ge=0),
     api_key: str = Security(verify_api_key),
 ):
@@ -606,25 +781,37 @@ def get_products_by_tier(
             # Still only the fixed top 10, but only the ones really in this tier (was: the whole
             # top 10 returned under every tier label, e.g. score-70 rows as "hot 80-100").
             # Blur first (top 3 by the list's own order), then keep this tier's rows.
-            rows = [r for r in free_list_view(free_top_products(), request)[0]
-                    if min_score <= float(r.get("virality_score") or 0) < upper]
-        else:
-            rows = _cached(("tier", tier, limit, offset), lambda: present_products(
-                _order_products(
-                    supabase.table("tiktok_products")
-                    .select("*")
-                    .eq("is_active", True)
-                    .gte("virality_score", min_score)
-                    .lt("virality_score", upper))
-                .range(offset, offset + limit - 1)
-                .execute().data), LIST_CACHE_SECONDS)
+            # Blurred rows carry no exact score, so the tier is picked on the unblurred copy.
+            view, extra = free_list_view(free_top_products(), request)
+            keep = {str(p.get("id")) for p in free_top_products()
+                    if min_score <= float(p.get("virality_score") or 0) < upper}
+            rows = [r for r in view if str(r.get("id")) in keep]
+            return _free_list_response(rows, extra, plan, tier=tier, range=f"{min_score}-{max_score}")
+
+        def load():
+            res = (_order_products(
+                       supabase.table("tiktok_products")
+                       .select("*", count="exact")
+                       .eq("is_active", True)
+                       .gte("virality_score", min_score)
+                       .lt("virality_score", upper))
+                   .range(offset, offset + limit - 1)
+                   .execute())
+            return present_products(res.data), res.count
+
+        rows, total = _cached(("tier", tier, limit, offset), load, LIST_CACHE_SECONDS)
 
         return {
             "success":  True,
             "tier":     tier,
             "range":    f"{min_score}-{max_score}",
             "count":    len(rows),
-            "products": rows
+            "offset":   offset,
+            "limit":    limit,
+            "plan":     plan,
+            "products": rows,
+            "total_available": total if total is not None else offset + len(rows),
+            **client_meta(),
         }
 
     except Exception:
@@ -638,12 +825,60 @@ def get_products_by_tier(
 @limiter.limit(LIST_LIMIT, key_func=ip_key)
 def get_stats(request: Request, api_key: str = Security(verify_api_key)):
     try:
-        return _cached("stats", _load_stats, LIST_CACHE_SECONDS)
+        return _cached_single_flight("stats", _load_stats, LIST_CACHE_SECONDS)
     except Exception:
         raise server_error("/stats")
 
 
+def _stats_body(total, hot, rising, watch, low, stages, top_categories, data_end_date, windows) -> dict:
+    stages = {**{s: 0 for s in V2_STAGES}, **(stages or {})}
+    windows = sorted(windows or [])
+    return {
+        "success": True,
+        "stats": {
+            "total_products": total,
+            # Score buckets, labelled "Score 80+" etc. in the UI. These legacy keys are the SAME
+            # numbers as score_tiers below and as /products/tier/{hot|rising|watch|pass}.
+            "hot":            hot,
+            "rising":         rising,
+            "watch":          watch,
+            # One definition everywhere: "hot" = virality_score >= 80. Life-cycle stages
+            # (emerging / rising / peaking / saturated / unknown) are a separate axis, never "hot".
+            "score_tiers": {
+                "score_80_plus": hot,
+                "score_65_79":   rising,
+                "score_50_64":   watch,
+                "score_below_50": low,
+            },
+            "hot_definition": f"virality_score >= {HOT_MIN_SCORE}",
+            # life-cycle stages, v2 names, active rows only
+            "stages":         stages,
+            "data_end_date":  data_end_date,
+            "window_days":    windows[0] if len(windows) == 1 else (windows or None),
+            "top_categories": top_categories,
+        }
+    }
+
+
 def _load_stats() -> dict:
+    """One SQL round-trip (catalogue_stats(), migration 20261203_remediation.sql). Before that migration
+    runs, the old Python path below is used."""
+    try:
+        d = supabase.rpc("catalogue_stats", {}).execute().data
+        if isinstance(d, list):
+            d = d[0] if d else None
+        if isinstance(d, dict) and "total" in d:
+            return _stats_body(int(d["total"]), int(d["hot"]), int(d["rising"]), int(d["watch"]), int(d["low"]),
+                               {k: int(v) for k, v in (d.get("stages") or {}).items()},
+                               [{"name": c["name"], "count": int(c["count"])} for c in d.get("categories") or []],
+                               d.get("data_end_date"), d.get("window_days"))
+    except Exception:
+        logger.warning("catalogue_stats RPC unavailable; using the Python stats scan "
+                       "(run supabase/migrations/20261203_remediation.sql)")
+    return _load_stats_scan()
+
+
+def _load_stats_scan() -> dict:
     # Exact counts (PostgREST caps a plain select at max-rows, default 1000).
     def n(lo=None, below=None):
         def build():
@@ -677,32 +912,9 @@ def _load_stats() -> dict:
         if p.get("window_days"):
             windows.add(p["window_days"])
     top_categories = sorted(categories.items(), key=lambda x: x[1], reverse=True)[:5]
-
-    return {
-        "success": True,
-        "stats": {
-            "total_products": total,
-            # Score buckets, labelled "Score 80+" etc. in the UI. These legacy keys are the SAME
-            # numbers as score_tiers below and as /products/tier/{hot|rising|watch|pass}.
-            "hot":            hot,
-            "rising":         rising,
-            "watch":          watch,
-            # One definition everywhere: "hot" = virality_score >= 80. Life-cycle stages
-            # (emerging / rising / peaking / saturated / unknown) are a separate axis, never "hot".
-            "score_tiers": {
-                "score_80_plus": hot,
-                "score_65_79":   rising,
-                "score_50_64":   watch,
-                "score_below_50": low,
-            },
-            "hot_definition": f"virality_score >= {HOT_MIN_SCORE}",
-            # life-cycle stages, v2 names, active rows only
-            "stages":         stages,
-            "data_end_date":  max(end_dates) if end_dates else None,
-            "window_days":    sorted(windows)[0] if len(windows) == 1 else (sorted(windows) or None),
-            "top_categories": [{"name": k, "count": v} for k, v in top_categories]
-        }
-    }
+    return _stats_body(total, hot, rising, watch, low, stages,
+                       [{"name": k, "count": v} for k, v in top_categories],
+                       max(end_dates) if end_dates else None, windows)
 
 
 # ==============================================================================
@@ -810,7 +1022,10 @@ def calculate_profit(req: ProfitRequest, request: Request, api_key: str = Securi
 def search_products(
     request: Request,
     q:       str = Query(..., min_length=2, max_length=200, description="Search keyword"),
-    limit:   int = Query(default=20, ge=1, le=100),
+    sort:    Optional[SortKey] = Query(default=None),
+    dir:     SortDir = Query(default="desc"),
+    launched_within: Optional[int] = Query(default=None, ge=1, le=3650),
+    limit:   int = Query(default=PRODUCTS_DEFAULT_LIMIT, ge=1, le=100),
     offset:  int = Query(default=0,  ge=0),
     api_key: str = Security(verify_api_key),
 ):
@@ -819,26 +1034,29 @@ def search_products(
         if not is_paid(plan):
             # Free / signed-out: the same fixed top 10 as /products. q is ignored on purpose:
             # searching would let anyone page through the paid catalogue 10 rows at a time.
-            rows, extra = free_list_view(free_top_products(), request)
-            return {"success": True, "query": q, "count": len(rows), "plan": plan, "products": rows, **extra}
+            top = free_top_products()
+            rows, extra = free_list_view(top, request)
+            rows = _free_sort_filter(rows, top, sort, dir, launched_within)
+            return _free_list_response(rows, extra, plan, query=q)
 
-        result = (
-            _order_products(
-                supabase.table("tiktok_products")
-                .select("*")
-                .eq("is_active", True)
-                .ilike("product_name", f"%{q}%"))
-            .range(offset, offset + limit - 1)
-            .execute()
-        )
+        query = _apply_launch_filter(
+            supabase.table("tiktok_products")
+            .select("*", count="exact")
+            .eq("is_active", True)
+            .ilike("product_name", f"%{_like_exact(q)}%"), launched_within)
+        result = _order_list(query, sort, dir).range(offset, offset + limit - 1).execute()
         rows = present_products(result.data)
 
         return {
             "success":  True,
             "query":    q,
             "count":    len(rows),
+            "offset":   offset,
+            "limit":    limit,
             "plan":     plan,
-            "products": rows
+            "products": rows,
+            "total_available": result.count if result.count is not None else offset + len(rows),
+            **client_meta(),
         }
 
     except Exception:
@@ -951,11 +1169,6 @@ CONFIRM_EMAIL_MESSAGE = "Confirm your email to use credits. Check your inbox for
 # One live Amazon search per user at a time (per process). Each one runs Apify + GPT for minutes.
 _amazon_inflight: set = set()
 _amazon_inflight_lock = threading.Lock()
-
-
-def _plan_for_email(email: str) -> str:
-    """Stored users.plan (kept for callers that only have an email; access checks use access_plan)."""
-    return _db_plan(email)
 
 
 def _safe_is_unlocked(email: str, product_id: str, platform: str) -> bool:
@@ -1082,28 +1295,6 @@ def get_suppliers(product_id: str, request: Request, user=Depends(resolve_user),
                   api_key: str = Security(verify_api_key)):
     """Legacy route. Used to give unlimited free Alibaba searches; now same rules as above."""
     return _supplier_search(product_id, "alibaba", request, True)
-
-
-@app.get("/sourcing/jobs/{job_id}")
-@limiter.limit(POLL_LIMIT)
-def get_sourcing_job(job_id: int, request: Request, user=Depends(resolve_user),
-                     api_key: str = Security(verify_api_key)):
-    """Frontend polls this every 3s after a photo search was queued (worker mode only)."""
-    email = user.email if user else None
-    if not email:
-        raise HTTPException(status_code=401, detail="Sign in required")
-    jobs = supabase.table("sourcing_jobs").select("*").eq("id", job_id).limit(1).execute().data
-    job = jobs[0] if jobs else None
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-    out = {"job_id": job_id, "status": job["status"]}
-    # Suppliers only for users who actually unlocked this product+platform.
-    if job["status"] == "done" and credits_v2.is_unlocked(email, job["product_id"], job["platform"]):
-        prows = supabase.table("tiktok_products").select("id, tiktok_price").eq("id", job["product_id"]).limit(1).execute().data
-        out["suppliers"] = [public_supplier(r) for r in verified_suppliers(prows[0], job["platform"])] if prows else []
-    if job["status"] in ("done", "no_match", "failed"):
-        out["credits"] = _balance(email)
-    return out
 
 
 # ==============================================================================
@@ -1267,17 +1458,60 @@ def _record_subscription(sub_id: str, email: str, user_id: Optional[str], varian
         return None
 
 
+def _parse_ts(value) -> Optional[datetime]:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        d = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def _status_pays(status: str, ends_at=None) -> bool:
+    """cancelled pays only until ends_at (when we know it); a missed subscription_expired no longer leaves
+    someone on Pro forever."""
+    status = (status or "").lower()
+    if status not in PAID_STATUSES:
+        return False
+    if status == "cancelled":
+        end = _parse_ts(ends_at)
+        if end is not None and end <= datetime.now(timezone.utc):
+            return False
+    return True
+
+
+def _record_ends_at(sub_id: str, ends_at) -> None:
+    """subscriptions.ends_at (column from 20261203_remediation.sql): set on cancelled, cleared otherwise."""
+    if not sub_id:
+        return
+    try:
+        supabase.table("subscriptions").update({"ends_at": ends_at}).eq("ls_subscription_id", sub_id).execute()
+    except Exception:
+        logger.warning("webhook: could not store subscriptions.ends_at (run 20261203_remediation.sql)")
+
+
+def _subscription_rows(column: str, value: str) -> list:
+    try:
+        return (supabase.table("subscriptions").select("ls_subscription_id, variant_id, status, ends_at")
+                .eq(column, value).execute().data or [])
+    except Exception:
+        # ends_at column not there yet (migration not run): read without it.
+        return (supabase.table("subscriptions").select("ls_subscription_id, variant_id, status")
+                .eq(column, value).execute().data or [])
+
+
 def _effective_plan(email: str, user_id: Optional[str], fallback: str, sub_id: str = "") -> str:
     """Best plan over all of this user's subscriptions that still pay. One lapsed subscription no
     longer downgrades someone who holds another active one (audit M4). The subscription this event is
     about counts as `fallback` (already worked out from variant OR product id), so a product-id match
     is not lost by re-reading only the stored variant id."""
     try:
-        rows = (supabase.table("subscriptions").select("ls_subscription_id, variant_id, status")
-                .eq("user_email", email).execute().data or [])
+        rows = _subscription_rows("user_email", email)
         if user_id:
-            rows += (supabase.table("subscriptions").select("ls_subscription_id, variant_id, status")
-                     .eq("user_id", user_id).execute().data or [])
+            rows += _subscription_rows("user_id", user_id)
     except Exception:
         logger.exception("webhook: subscriptions read failed; using this event's plan")
         return fallback
@@ -1285,7 +1519,7 @@ def _effective_plan(email: str, user_id: Optional[str], fallback: str, sub_id: s
     for r in rows:
         if sub_id and str(r.get("ls_subscription_id") or "") == sub_id:
             continue
-        if (r.get("status") or "").lower() in PAID_STATUSES:
+        if _status_pays(r.get("status"), r.get("ends_at")):
             p = _plan_for_variant(str(r.get("variant_id") or "")) or "free"
             if _PLAN_RANK[p] > _PLAN_RANK[best]:
                 best = p
@@ -1337,32 +1571,43 @@ def _event_key(payload: dict) -> str:
             f"{attrs.get('updated_at') or attrs.get('created_at')}")
 
 
-def _already_processed(event_key: str) -> bool:
+def _claim_event(event_key: str, event_name: str) -> Optional[bool]:
+    """Atomically claim this delivery: INSERT ... ON CONFLICT (id) DO NOTHING on webhook_events.
+    True = we own it, False = another delivery already claimed it, None = table unavailable."""
     try:
-        return bool(supabase.table("webhook_events").select("id").eq("id", event_key).limit(1).execute().data)
-    except Exception:
-        logger.exception("webhook_events read failed (processing anyway; handling is idempotent)")
-        return False
-
-
-def _mark_processed(event_key: str, event_name: str) -> None:
-    try:
-        supabase.table("webhook_events").insert({"id": event_key, "event_name": event_name}).execute()
+        res = (supabase.table("webhook_events")
+               .upsert({"id": event_key, "event_name": event_name}, on_conflict="id", ignore_duplicates=True)
+               .execute())
+        return bool(res.data)
     except Exception as e:
         if "duplicate" in str(e).lower() or "23505" in str(e):
-            return                               # a concurrent delivery finished first
-        logger.exception("webhook_events insert failed (event was processed)")
+            return False
+        logger.exception("webhook_events claim failed (processing anyway; handling is idempotent)")
+        return None
+
+
+def _release_event(event_key: str) -> None:
+    """Processing failed: drop the claim so Lemon Squeezy's retry is processed again."""
+    try:
+        supabase.table("webhook_events").delete().eq("id", event_key).execute()
+    except Exception:
+        logger.exception("webhook_events release failed for a failed event; its retry will be skipped")
 
 
 def _handle_webhook(payload: dict) -> dict:
-    """Idempotency: LS retries deliveries; each (event, object, updated_at) is recorded as processed
-    only AFTER it was handled. A failure raises (-> 500) so LS retries it."""
+    """Idempotency: LS retries deliveries and can deliver the same event twice at once. Each
+    (event, object, updated_at) is CLAIMED first with one atomic insert-or-ignore, so only one delivery
+    processes it. A failure releases the claim and raises (-> 500) so LS retries it."""
     event_key = _event_key(payload)
-    if _already_processed(event_key):
+    claimed = _claim_event(event_key, (payload.get("meta", {}) or {}).get("event_name") or "")
+    if claimed is False:
         return {"status": "ok", "duplicate": True}
-    result = _process_webhook(payload)
-    _mark_processed(event_key, (payload.get("meta", {}) or {}).get("event_name") or "")
-    return result
+    try:
+        return _process_webhook(payload)
+    except BaseException:
+        if claimed:
+            _release_event(event_key)
+        raise
 
 
 def _process_webhook(payload: dict) -> dict:
@@ -1412,8 +1657,11 @@ def _process_webhook(payload: dict) -> dict:
     if applied is False:
         logger.info("Webhook %s for subscription %s is older than what we hold; ignored", event_name, data.get("id"))
         return {"status": "ok", "stale": True}
+    ends_at = attrs.get("ends_at") if status == "cancelled" else None
+    if applied:
+        _record_ends_at(str(data.get("id") or ""), ends_at)
 
-    event_plan = plan if status in PAID_STATUSES else "free"
+    event_plan = plan if _status_pays(status, ends_at) else "free"
     new_plan = (event_plan if applied is None
                 else _effective_plan(email, user_id, event_plan, str(data.get("id") or "")))
     plan_before = _db_plan(email)
@@ -1671,7 +1919,7 @@ async def publish_blog_post(request: Request):
     if data.get("posts"):
         published_slug = data["posts"][0].get("slug", slug)
         published_url  = f"https://blog.tikprofitpro.shop/{published_slug}/"
-        await ping_google(published_url)
+        await ping_indexnow(published_url)
         logger.info("Published and pinged: %s", published_url)
 
     return data
@@ -1682,40 +1930,22 @@ async def publish_blog_post(request: Request):
 async def generate_blog_post(raw: Request):
     require_admin(raw)
     request = await raw.json()
-    import httpx, os
-    api_key = os.environ.get("GROQ_API_KEY", "")
-    prompt  = request.get("prompt", "")
-
-    if not api_key:
-        return {"content": None, "error": "GROQ_API_KEY not set in Render"}
-
+    prompt = str(request.get("prompt", "") or "")
+    if not prompt:
+        return JSONResponse({"content": None, "error": "prompt is required"}, status_code=400)
+    if not (GROQ_API_KEY or openai_sync_client):
+        return JSONResponse({"content": None, "error": "No AI provider configured (GROQ_API_KEY / OPENAI_API_KEY)"},
+                            status_code=503)
     try:
-        async with httpx.AsyncClient() as client:
-            res = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type":  "application/json",
-                },
-                json={
-                    "model":      "llama-3.3-70b-versatile",
-                    "max_tokens": 2000,
-                    "messages": [{"role": "user", "content": prompt}],
-                },
-                timeout=120.0,
-            )
-        data = res.json()
-
-        if "choices" not in data:
-            logger.error("Groq blog generation returned no choices (HTTP %s)", res.status_code)
-            return {"content": None, "error": "The AI provider returned an error"}
-
-        content = data["choices"][0]["message"]["content"]
-        return data
-
-    except Exception:
-        logger.exception("generate-blog-post failed")
-        return {"content": None, "error": "Blog post generation failed"}
+        content, provider = await run_in_threadpool(
+            llm_chat, [{"role": "user", "content": prompt}], 4000, False, 120.0)
+    except LLMUnavailable:
+        logger.error("generate-blog-post: Groq failed and no OpenAI fallback answered")
+        return JSONResponse({"content": None, "error": "The AI provider returned an error"}, status_code=502)
+    # Same shape as before (an OpenAI-style chat completion) plus a flat `content`.
+    return {"content": content, "provider": provider,
+            "model": GROQ_MODEL if provider == "groq" else OPENAI_FALLBACK_MODEL,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}]}
 
 
 @app.get("/get-image", dependencies=[Depends(require_legacy)])
@@ -1750,31 +1980,18 @@ async def get_image(request: Request, query: str = "ecommerce"):
         logger.exception("get-image failed")
         return {"url": None, "error": "Image search failed"}
     
-    # ─── Google Search Console Auto-Ping ─────────────────────────────
-async def ping_google(url: str):
-    """Ping Google to index a new URL immediately after publishing"""
-    import httpx
+async def ping_indexnow(url: str):
+    """IndexNow (Bing, Yandex, ...) after a publish. The old google.com/ping?sitemap= endpoint is retired."""
+    key = os.environ.get("INDEXNOW_KEY", "")
+    if not key:
+        return
     try:
-        # Method 1: Google Ping (IndexNow)
         async with httpx.AsyncClient() as client:
-            # Ping Google Search via IndexNow protocol
-            await client.get(
-                f"https://www.google.com/ping?sitemap=https://blog.tikprofitpro.shop/sitemap.xml",
-                timeout=10.0,
-            )
-            # Also ping Bing (IndexNow) — they share signals with Google
-            await client.post(
-                "https://api.indexnow.org/indexnow",
-                json={
-                    "host":    "blog.tikprofitpro.shop",
-                    "key":     os.environ.get("INDEXNOW_KEY", ""),
-                    "urlList": [url],
-                },
-                headers={"Content-Type": "application/json"},
-                timeout=10.0,
-            )
+            await client.post("https://api.indexnow.org/indexnow",
+                              json={"host": "blog.tikprofitpro.shop", "key": key, "urlList": [url]},
+                              headers={"Content-Type": "application/json"}, timeout=10.0)
     except Exception as e:
-        logger.warning("Ping error (non-fatal): %s", type(e).__name__)
+        logger.warning("IndexNow ping error (non-fatal): %s", type(e).__name__)
 
 
 @app.get("/indexnow")
@@ -1782,18 +1999,67 @@ async def indexnow_verify():
     indexnow_key = os.environ.get("INDEXNOW_KEY", "")
     return PlainTextResponse(indexnow_key)
 
+class LLMUnavailable(Exception):
+    """No provider could produce an answer (Groq failed and no OpenAI fallback, or both failed)."""
+
+
+def llm_chat(messages: list, max_tokens: int = 1500, json_mode: bool = False, timeout: float = 60.0) -> tuple[str, str]:
+    """(content, provider). Groq first (GROQ_MODEL, text only); on a Groq 4xx/5xx, network error or empty
+    answer, OpenAI (OPENAI_FALLBACK_MODEL) when OPENAI_API_KEY is set. Raises LLMUnavailable otherwise.
+    Sync: call it from a threadpool route or via run_in_threadpool."""
+    if GROQ_API_KEY:
+        body = {"model": GROQ_MODEL, "temperature": 0.3, "max_completion_tokens": max_tokens, "messages": messages}
+        if GROQ_MODEL.startswith("openai/gpt-oss"):
+            # Reasoning model: keep the thinking short and out of the answer, or it eats the token budget.
+            body.update({"reasoning_effort": "low", "include_reasoning": False})
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                r = client.post(GROQ_CHAT_URL, headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, json=body)
+            if r.status_code >= 400:
+                logger.warning("Groq %s answered HTTP %s; trying the fallback", GROQ_MODEL, r.status_code)
+            else:
+                content = ((r.json().get("choices") or [{}])[0].get("message") or {}).get("content")
+                if content:
+                    return content, "groq"
+                logger.warning("Groq %s returned no content; trying the fallback", GROQ_MODEL)
+        except (httpx.HTTPError, ValueError, AttributeError, IndexError):
+            logger.warning("Groq request failed; trying the fallback", exc_info=True)
+    if openai_sync_client is not None:
+        try:
+            kwargs = {"response_format": {"type": "json_object"}} if json_mode else {}
+            resp = openai_sync_client.chat.completions.create(
+                model=OPENAI_FALLBACK_MODEL, temperature=0.3, max_tokens=max_tokens, messages=messages, **kwargs)
+            content = resp.choices[0].message.content
+            if content:
+                return content, "openai"
+        except Exception:
+            logger.exception("OpenAI fallback failed")
+    raise LLMUnavailable("no LLM provider answered")
+
+
+def _json_object(text: str) -> dict:
+    """The JSON object in a model answer (tolerates ```json fences / text around it)."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        a, b = text.find("{"), text.rfind("}")
+        if a >= 0 and b > a:
+            return json.loads(text[a:b + 1])
+        raise
+
+
 @app.post("/generate-listing")
 @limiter.limit(LISTING_LIMIT)
 def generate_listing(req: GenerateListingRequest, request: Request, user=Depends(resolve_user)):
     """
-    Draft a TikTok Shop listing. Rewritten to stop generic "AI slop":
-    - looks at the product photo, so it describes the real item
+    Draft a TikTok Shop listing from the product title (text only; GROQ_MODEL, OpenAI fallback).
     - banned-word list (no "elevate", "game-changer", "must-have", emojis...)
     - concrete specs only; unknown facts become [fill in] placeholders instead of invented claims
     - respects TikTok Shop rules: no medical claims, no "best/#1", no competitor brands
-    Requires a signed-in user (it spends OpenAI money). Plain `def`: runs in the threadpool.
-    Image: looked up server-side from product_id. A client-sent image_url is only used when no
-    product_id is given, and then only through safe_fetch (public hosts only, no internal network).
+    Requires a signed-in user (it spends LLM money). Plain `def`: runs in the threadpool.
+    product_id / image_url are accepted for compatibility and ignored: no image is fetched.
     """
     if not user:
         raise HTTPException(status_code=401, detail="Sign in to generate listings")
@@ -1803,29 +2069,11 @@ def generate_listing(req: GenerateListingRequest, request: Request, user=Depends
     if not (GROQ_API_KEY or openai_sync_client):
         raise HTTPException(status_code=503, detail="Listing generator is not configured")
 
-    image_url = ""
-    if req.product_id:
-        pid = parse_uuid(req.product_id)
-        rows = (supabase.table("tiktok_products").select("image_storage_url, thumbnail_url")
-                .eq("id", pid).limit(1).execute().data) if pid else []
-        if not rows:
-            raise HTTPException(status_code=404, detail="Product not found")
-        image_url = rows[0].get("image_storage_url") or rows[0].get("thumbnail_url") or ""
-    elif req.image_url:
-        image_url = req.image_url
-
-    image_part = []
-    if image_url:
-        from image_search import fetch_image_bytes, _data_url
-        img = fetch_image_bytes(image_url)   # safe_fetch inside
-        if img:
-            image_part = [{"type": "image_url", "image_url": {"url": _data_url(img), "detail": "low"}}]
-
     system = """You write TikTok Shop product listings for a US seller who will sell their OWN white-label version of this product.
 
 Write like a careful human merchandiser, not a marketer:
 - Plain, specific, short sentences. Say what it is, what it's made of, size, what's in the box, who it's for.
-- Only state facts you can see in the photo or read in the input. If a spec is unknown, write [fill in: size], [fill in: material] etc. Never invent numbers, certifications, ingredients or results.
+- Only state facts you can read in the input (title, price, category). If a spec is unknown, write [fill in: size], [fill in: material] etc. Never invent numbers, certifications, ingredients or results.
 - BANNED words/phrases: elevate, game-changer, must-have, revolutionary, transform, unleash, ultimate, perfect, effortless, seamless, luxurious, premium quality, take it to the next level, say goodbye, look no further, whether you're, in today's world, viral, best, #1, guaranteed. No emojis. No exclamation marks.
 - TikTok Shop policy: no medical or cure claims, no before/after promises, no other brands' names.
 - Title: max 120 characters, format "<Product type> - <key spec/material> - <key use>", no brand, no ALL CAPS.
@@ -1841,31 +2089,15 @@ Respond ONLY with JSON:
 Selling price: ${req.price}
 Category hint: {req.category}"""
 
+    # Text only (2026-12-03): generated from the title, price and category. No image is fetched or sent.
     messages = [
         {"role": "system", "content": system},
-        {"role": "user", "content": [{"type": "text", "text": user_text}] + image_part},
+        {"role": "user", "content": user_text},
     ]
     try:
-        if GROQ_API_KEY:
-            # Groq (OpenAI-compatible, much cheaper). Llama 4 Scout reads images.
-            with httpx.Client(timeout=60) as client:
-                r = client.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                    json={"model": os.getenv("LISTING_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"),
-                          "temperature": 0.3, "max_tokens": 700,
-                          "response_format": {"type": "json_object"}, "messages": messages},
-                )
-            r.raise_for_status()
-            content = r.json()["choices"][0]["message"]["content"]
-        else:
-            resp = openai_sync_client.chat.completions.create(
-                model="gpt-4o-mini", temperature=0.3, max_tokens=700,
-                response_format={"type": "json_object"}, messages=messages,
-            )
-            content = resp.choices[0].message.content
-        return json.loads(content or "{}")
-    except Exception:
+        content, _provider = llm_chat(messages, max_tokens=1500, json_mode=True)
+        return _json_object(content or "{}")
+    except (LLMUnavailable, ValueError):
         logger.exception("generate-listing failed")
         raise HTTPException(status_code=502, detail="The listing generator couldn't finish. Try again in a minute.")
 
@@ -1884,6 +2116,7 @@ def get_shops(
     try:
         if not is_paid(plan):
             rows, _ = free_top_shops()
+            rows = [lock_shop_revenue(r) for r in rows]
             return {"shops": rows, "total": len(rows), "limit": FREE_PRODUCT_LIMIT, "offset": 0, "plan": plan}
 
         # Valid sort columns
@@ -1994,7 +2227,11 @@ def get_catalogue_shops(
         shops = data["shops"]
         if not is_paid(plan):
             free_ids = free_top_product_ids()
-            page = [dict(s, top_products=[p for p in s["top_products"] if str(p["id"]) in free_ids])
+            # Shop revenue is never sent to Free (a shop with one top-10 product gave that product's revenue
+            # away exactly): only a coarse bucket.
+            page = [dict(s, top_products=[p for p in s["top_products"] if str(p["id"]) in free_ids],
+                         revenue_window=None, revenue_share_pct=None, revenue_locked=True,
+                         revenue_bucket=cv2.gmv_bucket(s.get("revenue_window")))
                     for s in shops[:FREE_PRODUCT_LIMIT]]
             if cv2.free_blur_enabled():   # same top-3 GMV rule as the product list
                 top3 = {str(p.get("id")) for p in free_top_products()[:cv2.FREE_GMV_VISIBLE]}
@@ -2035,318 +2272,24 @@ def get_creators(
             return {"creators": rows, "plan": plan, "total_available": total,
                     "with_email_shown": sum(1 for r in rows if r.get("has_email"))}
         order_col = sort_by if sort_by in ("gmv_total", "followers", "engagement_rate", "video_gmv", "live_gmv") else "gmv_total"
+        offset = min(offset, CREATORS_MAX_OFFSET)          # no paging through the whole table
         query = supabase.table("creators").select("*")
         if creator_type:
             query = query.eq("creator_type", creator_type)
-        res = query.order(order_col, desc=True, nullsfirst=False).range(offset, offset + limit - 1).execute()
-        return {"creators": res.data or [], "plan": plan}
+        res = (query.order(order_col, desc=True, nullsfirst=False).order("tiktok_handle")
+               .range(offset, offset + limit - 1).execute())
+        rows = res.data or []
+        granted, used = consume_daily_quota(credits_v2.user_from_request(request), "creators", len(rows),
+                                            CREATORS_DAILY_CAP)
+        rows = rows[:granted]
+        out = {"creators": rows, "plan": plan, "offset": offset, "limit": limit}
+        if used is not None:
+            out["quota"] = {"limit": CREATORS_DAILY_CAP, "used": used}
+        return out
+    except (HTTPException, DailyLimitExceeded):
+        raise
     except Exception:
         raise server_error("/creators")
-
-# ================================================================
-# /api/jobs — real jobs from Remotive + Adzuna
-# ================================================================
-@app.get("/api/jobs", dependencies=[Depends(require_legacy)])
-async def get_jobs(request: Request, niches: str = "", location: str = "remote", job_type: str = "Any"):
-    require_admin(request)
-    niche_list = [n.strip().lower() for n in niches.split(",") if n.strip()]
-    all_jobs = []
- 
-    # 1. REMOTIVE — free, no key needed
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            for niche in niche_list[:3]:
-                r = await client.get(
-                    f"https://remotive.com/api/remote-jobs?search={niche.replace(' ','+')}&limit=20"
-                )
-                if r.status_code == 200:
-                    for j in r.json().get("jobs", []):
-                        all_jobs.append({
-                            "id":          str(j.get("id")),
-                            "title":       j.get("title", ""),
-                            "company":     j.get("company_name", ""),
-                            "source":      "Remotive",
-                            "location":    j.get("candidate_required_location", "Remote"),
-                            "type":        j.get("job_type", "full_time").replace("_", "-").title(),
-                            "salary":      j.get("salary") or "Not listed",
-                            "description": (j.get("description", "")[:300] + "...").strip(),
-                            "url":         j.get("url", ""),
-                            "applyEmail":  "",
-                            "postedDate":  j.get("publication_date", "")[:10],
-                            "skills":      j.get("tags", [])[:6],
-                            "badge":       "new",
-                            "real":        True,
-                        })
-    except Exception as e:
-        print(f"[Remotive error] {e}")
- 
-    # 2. ADZUNA — free key from developer.adzuna.com
-    if ADZUNA_ID and ADZUNA_KEY:
-        try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                for niche in niche_list[:2]:
-                    r = await client.get(
-                        f"https://api.adzuna.com/v1/api/jobs/us/search/1"
-                        f"?app_id={ADZUNA_ID}&app_key={ADZUNA_KEY}"
-                        f"&results_per_page=10&what={niche.replace(' ','%20')}"
-                        f"&content-type=application/json"
-                    )
-                    if r.status_code == 200:
-                        for j in r.json().get("results", []):
-                            sal = ""
-                            if j.get("salary_min") and j.get("salary_max"):
-                                sal = f"${int(j['salary_min']):,} – ${int(j['salary_max']):,}"
-                            all_jobs.append({
-                                "id":          str(j.get("id")),
-                                "title":       j.get("title", ""),
-                                "company":     j.get("company", {}).get("display_name", ""),
-                                "source":      "Adzuna",
-                                "location":    j.get("location", {}).get("display_name", "Remote"),
-                                "type":        "Full-time",
-                                "salary":      sal or "Not listed",
-                                "description": (j.get("description", "")[:300] + "...").strip(),
-                                "url":         j.get("redirect_url", ""),
-                                "applyEmail":  "",
-                                "postedDate":  j.get("created", "")[:10],
-                                "skills":      [],
-                                "badge":       "new",
-                                "real":        True,
-                            })
-        except Exception as e:
-            print(f"[Adzuna error] {e}")
- 
-    # Deduplicate
-    seen, unique = set(), []
-    for j in all_jobs:
-        key = f"{j['title'].lower()}|{j['company'].lower()}"
-        if key not in seen:
-            seen.add(key)
-            unique.append(j)
- 
-    # Score against niches
-    def score(job):
-        text = (job["title"] + " " + job["description"] + " " + " ".join(job.get("skills",[]))).lower()
-        s = 50
-        for n in niche_list:
-            words = n.split()
-            if all(w in text for w in words): s += 30
-            elif any(w in text for w in words): s += 15
-        if job.get("salary") and job["salary"] != "Not listed": s += 5
-        if job.get("postedDate", "") >= "2026-04": s += 8
-        return min(s, 99)
- 
-    for j in unique:
-        j["match"] = score(j)
-        j["badge"] = "hot" if j["match"] >= 85 else "featured" if j["match"] >= 70 else "new"
- 
-    unique.sort(key=lambda x: x["match"], reverse=True)
- 
-    return JSONResponse({
-        "jobs": unique[:15],
-        "total": len(unique),
-        "sources": {
-            "remotive": sum(1 for j in unique[:15] if j["source"] == "Remotive"),
-            "adzuna":   sum(1 for j in unique[:15] if j["source"] == "Adzuna"),
-        }
-    })
- 
- 
-# ================================================================
-# /api/parse-cv — upload PDF, GPT extracts structured profile
-# ================================================================
-@app.post("/api/parse-cv", dependencies=[Depends(require_legacy)])
-async def parse_cv(request: Request):
-    # Auth + size checks run BEFORE the body is read (no File() param, so FastAPI doesn't parse it).
-    require_admin(request)
-    _require_content_length(request, _MAX_UPLOAD_BYTES)
-    form = await request.form(max_files=1, max_fields=5)
-    tmp_path = None
-    try:
-        file = form.get("file")
-        if not file or not hasattr(file, "read"):
-            return JSONResponse({"error": "Upload a PDF as 'file'"}, status_code=400)
-        if not (file.filename or "").lower().endswith(".pdf"):
-            return JSONResponse({"error": "Only PDF files supported"}, status_code=400)
-        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-            tmp_path = tmp.name
-            await _copy_upload(file, tmp, _MAX_UPLOAD_BYTES)
-
-        def _extract(path: str) -> str:
-            import pdfplumber
-            out = ""
-            with pdfplumber.open(path) as pdf:
-                for page in pdf.pages:
-                    out += (page.extract_text() or "") + "\n"
-            return out
-
-        try:
-            text = await run_in_threadpool(_extract, tmp_path)
-        except Exception:
-            logger.exception("parse-cv: PDF read error")
-            return JSONResponse({"error": "Could not read this PDF"}, status_code=400)
-    finally:
-        await form.close()
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-
-    if not text.strip():
-        return JSONResponse({"error": "Could not extract text from PDF"}, status_code=400)
- 
-    prompt = f"""Extract structured info from this CV. Return ONLY valid JSON, no markdown:
-{{
-  "name": "full name",
-  "email": "email or empty string",
-  "role": "current or most recent job title",
-  "linkedin": "linkedin url or empty string",
-  "skills": "comma separated top 10 technical skills",
-  "bio": "2-sentence professional summary",
-  "projects": "comma separated key projects max 5",
-  "experience_years": "number as string",
-  "education": "degree and institution"
-}}
-CV:
-{text[:4000]}"""
- 
-    try:
-        resp = await openai_client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=600,
-            temperature=0.2,
-        )
-        raw = resp.choices[0].message.content or ""
-        s, e = raw.find("{"), raw.rfind("}")
-        return JSONResponse({"profile": json.loads(raw[s:e+1]), "cv_text": text[:2000]})
-    except Exception:
-        logger.exception("parse-cv: AI parse failed")
-        return JSONResponse({"error": "Could not parse this CV"}, status_code=500)
- 
- 
-# ================================================================
-# /api/extract-email — fetch job page, GPT extracts apply email
-# ================================================================
-@app.get("/api/extract-email", dependencies=[Depends(require_legacy)])
-async def extract_email(request: Request, url: str = ""):
-    require_admin(request)
-    if openai_client is None:
-        return JSONResponse({"email": "", "error": "AI not configured"})
-    if not url.startswith(("http://", "https://")):
-        return JSONResponse({"email": ""})
-    """
-    Fetches the job posting page and uses GPT to extract
-    any apply/contact email address from the HTML content.
-    Returns {"email": "found@email.com"} or {"email": ""}
-    """
-    if not url:
-        return JSONResponse({"email": ""})
- 
-    # Fetch the job page (SSRF-safe: public hosts only, redirects re-checked, 2 MB cap)
-    r = await run_in_threadpool(safe_fetch, url, 2_000_000, 12.0, 3, None,
-                                {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
-    if r is None:
-        return JSONResponse({"email": "", "error": "Could not fetch that page"})
-    html = r.text
- 
-    # Strip HTML tags — keep only visible text
-    import re
-    text = re.sub(r'<[^>]+>', ' ', html)
-    text = re.sub(r'\s+', ' ', text).strip()
- 
-    # Quick regex pass first — fast and free
-    email_pattern = re.findall(r'[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}', text)
-    # Filter out common non-apply emails
-    exclude = ['sentry', 'noreply', 'no-reply', 'example', 'placeholder', 'wixpress',
-               '.png', '.jpg', 'support@', 'info@lever', 'info@greenhouse']
-    candidates = [e for e in email_pattern if not any(x in e.lower() for x in exclude)]
- 
-    if candidates:
-        # Return the first clean candidate directly — no GPT needed
-        return JSONResponse({"email": candidates[0], "all": candidates[:5], "method": "regex"})
- 
-    # No email found via regex — try GPT on page text
-    try:
-        prompt = f"""Look at this job posting page text and find any email address for applying or contacting about the job.
-Return ONLY valid JSON: {{"email": "found@email.com"}} or {{"email": ""}} if none found.
-Do not invent or guess emails. Only return real emails visible in the text.
- 
-Page text (first 2000 chars):
-{text[:2000]}"""
- 
-        resp = await openai_client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=80,
-            temperature=0,
-        )
-        raw = resp.choices[0].message.content or ""
-        s, e = raw.find("{"), raw.rfind("}")
-        result = json.loads(raw[s:e+1])
-        result["method"] = "gpt"
-        return JSONResponse(result)
-    except Exception:
-        logger.exception("extract-email: AI step failed")
-        return JSONResponse({"email": "", "error": "Could not read an email from that page"})
- 
- 
-# ================================================================
-# /api/ai-proxy — cover email + CV summary generation (unchanged)
-# ================================================================
-AI_PROXY_MODELS = {m.strip() for m in os.getenv("AI_PROXY_MODELS", "gpt-4o-mini").split(",") if m.strip()}
-AI_PROXY_MAX_TOKENS = 2000
-
-
-@app.post("/api/ai-proxy", dependencies=[Depends(require_legacy)])
-async def ai_proxy(request: Request, api_key: str = Security(verify_api_key)):
-    require_admin(request)
-    if openai_client is None:
-        return JSONResponse({"error": "AI not configured"}, status_code=503)
-    # Was open to the whole internet: anyone could spend the OpenAI balance.
-    try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            return JSONResponse({"error": "Send a JSON object"}, status_code=400)
-        model = body.get("model") or "gpt-4o-mini"
-        if model not in AI_PROXY_MODELS:          # caller can't pick an expensive model
-            model = "gpt-4o-mini" if "gpt-4o-mini" in AI_PROXY_MODELS or not AI_PROXY_MODELS else sorted(AI_PROXY_MODELS)[0]
-        try:
-            max_tokens = int(body.get("max_tokens") or AI_PROXY_MAX_TOKENS)
-        except (TypeError, ValueError):
-            max_tokens = AI_PROXY_MAX_TOKENS
-        max_tokens = max(1, min(max_tokens, AI_PROXY_MAX_TOKENS))
-        try:
-            temperature = float(body.get("temperature", 0.7))
-        except (TypeError, ValueError):
-            temperature = 0.7
-        messages = body.get("messages", [])
-        if not isinstance(messages, list):
-            return JSONResponse({"error": "messages must be a list"}, status_code=400)
-        resp = await openai_client.chat.completions.create(
-            model       = model,
-            messages    = messages,
-            max_tokens  = max_tokens,
-            temperature = max(0.0, min(temperature, 1.5)),
-        )
-        return JSONResponse({"content": resp.choices[0].message.content or ""})
-    except Exception:
-        logger.exception("ai-proxy failed")
-        return JSONResponse({"error": "AI request failed"}, status_code=500)
- 
- 
-# ================================================================
-# /jobs — serves job_hunt.html
-# ================================================================
-@app.get("/jobs", response_class=HTMLResponse, dependencies=[Depends(require_legacy)])
-async def job_hunt_ui(request: Request):
-    require_admin(request)
-    path = os.getenv("JOB_HUNT_HTML", r"F:\profitscout\job_hunt.html")
-    if not os.path.exists(path):
-        return HTMLResponse("<h2>job_hunt.html not found</h2>", status_code=404)
-    with open(path, "r", encoding="utf-8") as f:
-        return HTMLResponse(f.read())
- 
 
  # ─── Daily Blog Autopilot Endpoint ───────────────────────────────
 @app.post("/run-autopilot", dependencies=[Depends(require_legacy)])
@@ -2413,7 +2356,7 @@ def me(request: Request, user=Depends(resolve_user), api_key: str = Security(ver
     """What the UI needs to show the right plan: `plan` is what the caller can see (admins = ultimate),
     `billing_plan` is the stored users.plan that credits and Lemon Squeezy use."""
     if not user:
-        return {"signed_in": False, "plan": "free", "billing_plan": "free", "admin": False}
+        return {"signed_in": False, "plan": "free", "billing_plan": "free", "admin": False, **client_meta()}
     admin = is_admin(user)
     try:
         billing = _db_plan_or_raise(user.email)
@@ -2422,7 +2365,8 @@ def me(request: Request, user=Depends(resolve_user), api_key: str = Security(ver
         # minute on any DB hiccup. A 503 lets the app retry instead. Access checks still fail closed.
         logger.exception("/me: plan lookup failed")
         raise HTTPException(status_code=503, detail="Plan lookup failed, please retry")
-    return {"signed_in": True, "plan": access_plan(user, billing), "billing_plan": billing, "admin": admin}
+    return {"signed_in": True, "plan": access_plan(user, billing), "billing_plan": billing, "admin": admin,
+            **client_meta()}
 
 
 @app.get("/admin/billing/lookup")
@@ -3043,7 +2987,7 @@ def _unlocked_for(unlocks: dict, pid: str, need: str) -> bool:
 
 def _free_total_available() -> Optional[int]:
     try:
-        return int(_cached("stats", _load_stats, LIST_CACHE_SECONDS)["stats"]["total_products"])
+        return int(_cached_single_flight("stats", _load_stats, LIST_CACHE_SECONDS)["stats"]["total_products"])
     except Exception:
         return None
 
@@ -3155,6 +3099,8 @@ def get_product_creators(product_id: str, request: Request, api_key: str = Secur
         raise HTTPException(status_code=404, detail="Product not found")
     try:
         product, user, plan, unlocks, full, _ = _gate_product(pid, request)
+        if full:   # a full list (handles, links, emails) counts against the daily quota
+            consume_daily_quota(user, "product_creators", 1, PRODUCT_CREATORS_DAILY_CAP)
         exact = _cached(("pc-exact", pid), lambda: _load_exact_creators(product.get("tiktok_product_id")),
                         LIST_CACHE_SECONDS)
         similar = _cached(("pc-similar", pid), lambda: _load_similar_creators(
@@ -3172,7 +3118,7 @@ def get_product_creators(product_id: str, request: Request, api_key: str = Secur
             "similar": cv2.gate_creators(similar, full, partial_rows=0 if exact else 2),
             "find_more": {"url": TIKTOK_FIND_CREATORS_URL, "category_hint": cv2.leaf_category(product.get("category"))},
         }
-    except HTTPException:
+    except (HTTPException, DailyLimitExceeded):
         raise
     except Exception:
         raise server_error("/products/{id}/creators")
@@ -3374,13 +3320,20 @@ def _process_unlock_order(meta: dict, data: dict, attrs: dict, email: str, user_
         logger.warning("Webhook unlock order %s: product signature mismatch; not recorded", data.get("id"))
         return {"status": "ok"}
     order_id = str(data.get("id") or "")
-    n = cv2.unlock_pack_size()
+    item = attrs.get("first_order_item") or {}
+    try:
+        quantity = max(1, min(100, int((item if isinstance(item, dict) else {}).get("quantity") or 1)))
+    except (TypeError, ValueError):
+        quantity = 1
+    n = cv2.unlock_pack_size() * quantity       # buying 3 packs gives 3x the reveals
     kind = cv2.unlock_kind()
     now = _now()
     rows = [{"user_id": user_id, "user_email": email, "product_id": (pid if i == 0 else None), "kind": kind,
              "paid_at": attrs.get("created_at") or now, "order_id": order_id, "slot": i} for i in range(n)]
     try:
-        supabase.table("product_unlocks").upsert(rows, on_conflict="order_id,slot").execute()
+        # ON CONFLICT DO NOTHING: a replayed webhook must never reset a slot the user already claimed
+        # (the old merge-upsert wrote product_id=NULL back over claimed pack slots).
+        supabase.table("product_unlocks").upsert(rows, on_conflict="order_id,slot", ignore_duplicates=True).execute()
     except Exception:
         logger.exception("Webhook unlock order %s: product_unlocks write failed", order_id)
         raise WebhookRetry("product_unlocks insert failed")
@@ -3401,4 +3354,9 @@ def _process_unlock_refund(data: dict, attrs: dict) -> dict:
     return {"status": "ok", "unlock_revoked": True}
 
 
-app.include_router(build_router(supabase, verify_api_key))
+app.include_router(build_router(supabase, verify_api_key, limiter=limiter,
+                                user_from_request=credits_v2.user_from_request))
+
+# Public blog (GET /blog/posts, /blog/posts/{slug}) and GET /sitemap.xml for the main site.
+from blog import build_blog_router  # noqa: E402
+app.include_router(build_blog_router(supabase, limiter=limiter, key_func=ip_key))

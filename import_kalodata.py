@@ -462,11 +462,6 @@ def only_columns(records, have, table, log, warnings):
     return [{k: v for k, v in r.items() if k in have} for r in records]
 
 
-def growth_from_history(sb: Client, pid: str, end: str, days: int):
-    """Previous snapshot with the same window length, or None (one product; see history_for)."""
-    return history_for(sb, [pid], end, days).get(pid)
-
-
 def history_for(sb: Client, pids, end: str, days: int, max_gap_days: int | None = None):
     """{pid: previous snapshot} for products whose export ends on `end` with a `days` window.
     Only a snapshot that ended within max(7, days) days before `end` counts: comparing today's
@@ -677,7 +672,7 @@ def import_products(paths, dry_run=False, rehost=False, deactivate=False, log=pr
             p.pop("shop_name", None)                 # unknown: don't blank a stored shop name
         if not p.get("thumbnail_url"):
             p.pop("thumbnail_url", None)             # no image in this export: keep the stored one
-        if rehost and p["thumbnail_url"]:
+        if rehost and p.get("thumbnail_url"):     # rows without an image are skipped, not a KeyError
             url = rehost_image(sb, p["tiktok_product_id"], p["thumbnail_url"], log=log)
             if url:
                 p["image_storage_url"] = url

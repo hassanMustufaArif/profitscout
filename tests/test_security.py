@@ -26,6 +26,8 @@ os.environ.update({
     "API_KEY": "test-api-key", "LEMONSQUEEZY_WEBHOOK_SECRET": "whsec-test",
     "LEMONSQUEEZY_PRODUCT_ID": "111", "LEMONSQUEEZY_ULTIMATE_PRODUCT_ID": "222",
     "ADMIN_EMAILS": "boss@example.com", "ADMIN_USER_IDS": "",
+    # The test client connects from 127.0.0.1; trust it like a Cloudflare edge so CF-Connecting-IP works.
+    "TRUSTED_PROXY_CIDRS": "127.0.0.1/32",
 })
 for k in ("ENABLE_DOCS", "ENABLE_LEGACY_ENDPOINTS", "OPENAI_API_KEY", "GROQ_API_KEY"):
     os.environ.pop(k, None)
@@ -40,7 +42,7 @@ import main  # noqa: E402
 import security  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-client = TestClient(main.app, raise_server_exceptions=False)
+client = TestClient(main.app, raise_server_exceptions=False, client=("127.0.0.1", 50000))
 _ip = itertools.count(1)
 
 
@@ -164,7 +166,9 @@ def test_free_creators_and_shops_fixed():
     DB.tables["shops"] = [{"shop_name": f"s{i}", "gmv_total": 500 - i, "follower_count": i} for i in range(25)]
     a = client.get("/creators", headers=H()).json()["creators"]
     b = client.get("/creators?creator_type=live&sort_by=followers&offset=10", headers=H()).json()["creators"]
-    assert [c["tiktok_handle"] for c in a] == [c["tiktok_handle"] for c in b] == [f"c{i}" for i in range(10)]
+    # fixed top 10 whatever the params; handles masked (2 teaser rows) or hidden (2026-12-03)
+    assert [c["gmv_total"] for c in a] == [c["gmv_total"] for c in b] and [c["gmv_total"] for c in a] == [1000 - i for i in range(10)]
+    assert [c["tiktok_handle"] for c in a[:3]] == ["c••", "c••", None]
     assert all("contact_email" not in c for c in a)
     s1 = client.get("/shops", headers=H()).json()["shops"]
     s2 = client.get("/shops?sort_by=follower_count&offset=15", headers=H()).json()["shops"]
@@ -434,13 +438,14 @@ def test_safe_fetch_rechecks_redirects(monkeypatch):
     assert image_search.fetch_image_bytes("http://169.254.169.254/x") is None
 
 
-def test_generate_listing_uses_product_image_not_client_url(monkeypatch):
+def test_generate_listing_is_text_only_and_never_fetches_images(monkeypatch):
     rows = seed_products()
     DB.add_user("p", "pro2@example.com", plan="pro")
     fetched = []
     import image_search
     monkeypatch.setattr(image_search, "fetch_image_bytes", lambda url, *a, **k: fetched.append(url) or None)
     monkeypatch.setattr(main, "GROQ_API_KEY", "")
+    sent = {}
 
     class FakeOpenAI:
         class chat:
@@ -448,11 +453,13 @@ def test_generate_listing_uses_product_image_not_client_url(monkeypatch):
                 @staticmethod
                 def create(**k):
                     from types import SimpleNamespace as N
+                    sent.update(k)
                     return N(choices=[N(message=N(content='{"title": "t"}'))])
     monkeypatch.setattr(main, "openai_sync_client", FakeOpenAI)
     body = {"product_name": "x", "price": 1, "product_id": rows[2]["id"], "image_url": "http://169.254.169.254/"}
     r = client.post("/generate-listing", json=body, headers=H("p"))
-    assert r.status_code == 200 and fetched == [rows[2]["thumbnail_url"]]
+    assert r.status_code == 200 and r.json() == {"title": "t"} and fetched == []
+    assert all(isinstance(m["content"], str) for m in sent["messages"])        # no image parts
     # free users can't use it
     DB.add_user("f", "free2@example.com")
     assert client.post("/generate-listing", json=body, headers=H("f")).status_code == 402
@@ -486,7 +493,19 @@ def test_admin_import_rejects_oversize_by_header():
 
 def test_admin_import_dry_run_works(tmp_path):
     DB.add_user("adm", "boss@example.com", confirmed=True)
-    csv_text = open(os.path.join(ROOT, "data", "kitchen_export.csv"), "rb").read()
+    # Made-up rows in the Kalodata product-export layout (data/*.csv is no longer tracked in git).
+    csv_text = (
+        "Date Range,Product Name,img_url,Category,Price($),Launch Date,Product Rating,Item Sold,Avg. Unit Price($),"
+        "Commission Rate,Revenue($),Live Revenue($),Video Revenue($),Shopping Mall Revenue($),Creator Number,"
+        "Creator Conversion Ratio,KalodataUrl,TikTokUrl\n"
+        "2026-01-25~2026-02-23,Test cookware set,https://cdn.example.com/a.jpeg,Kitchenware > Cookware,56.39,"
+        "2025-07-22,4.6,4366,51.14,5%,223269.34,209297.51,11612.3,2359.53,119,36.97%,"
+        "https://www.kalodata.com/product/detail?id=1731479387594331116,"
+        "https://www.tiktok.com/shop/pdp/1731479387594331116\n"
+        "2026-01-25~2026-02-23,Test pan,https://cdn.example.com/b.jpeg,Kitchenware > Cookware,19.99,"
+        "2024-11-17,4.7,3060,19.92,10%,61000.0,0,61000.0,0,75,40.1%,"
+        "https://www.kalodata.com/product/detail?id=1729711328833081826,"
+        "https://www.tiktok.com/shop/pdp/1729711328833081826\n").encode()
     files = [("files", ("kitchen_export.csv", io.BytesIO(csv_text), "text/csv"))]
     r = client.post("/admin/import", files=files, data={"dry_run": "true"}, headers=H("adm"))
     assert r.status_code == 200, r.text
@@ -498,26 +517,18 @@ def test_admin_import_dry_run_works(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# L5 ai-proxy clamp (when legacy routes are switched on)
+# Phase 4 (2026-12-03): the job-board / CV / ai-proxy routes and /sourcing/jobs are deleted, not just off
 # ---------------------------------------------------------------------------
-def test_ai_proxy_clamps_model_and_tokens(monkeypatch):
+@pytest.mark.parametrize("method,path", [
+    ("post", "/api/ai-proxy"), ("post", "/api/parse-cv"), ("get", "/api/extract-email?url=https://x.com"),
+    ("get", "/api/jobs"), ("get", "/jobs"), ("get", "/sourcing/jobs/1"),
+])
+def test_deleted_legacy_routes_are_gone_even_with_the_flag(monkeypatch, method, path):
     monkeypatch.setattr(main, "ENABLE_LEGACY_ENDPOINTS", True)
     monkeypatch.setattr(main, "ADMIN_SECRET", "adm-secret")
-    seen = {}
-
-    class FakeAsync:
-        class chat:
-            class completions:
-                @staticmethod
-                async def create(**k):
-                    seen.update(k)
-                    from types import SimpleNamespace as N
-                    return N(choices=[N(message=N(content="hi"))])
-    monkeypatch.setattr(main, "openai_client", FakeAsync)
-    r = client.post("/api/ai-proxy", json={"model": "o1-pro", "max_tokens": 100000, "messages": []},
-                    headers={**H(), "X-Admin-Secret": "adm-secret"})
-    assert r.status_code == 200
-    assert seen["model"] == "gpt-4o-mini" and seen["max_tokens"] == 2000
+    r = getattr(client, method)(path, headers={**H(), "X-Admin-Secret": "adm-secret"})
+    assert r.status_code in (404, 405)
+    assert not hasattr(main, "openai_client") and not hasattr(main, "ping_google")
 
 
 # ---------------------------------------------------------------------------

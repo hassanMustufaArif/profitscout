@@ -1,3 +1,7 @@
+> **2026-12-03:** the Railway worker mode described below was removed (`sourcing/worker.py`, `browser.py`, `sites.py`,
+> `Dockerfile.worker`, `requirements-worker.txt`, `GET /sourcing/jobs/{id}`). Suppliers are pre-sourced by
+> `sourcing/presource.py` (see PRESOURCING.md). Kept for history only.
+
 # Photo sourcing pipeline
 
 ```

@@ -2,7 +2,7 @@
 TikProfitPro: shared security helpers
 =====================================
 - normalize_plan()  one place that turns users.plan into free / pro / ultimate
-- client_ip()       caller IP behind Cloudflare / Render
+- client_ip()       caller IP behind Cloudflare / Render (CF header only from Cloudflare ranges)
 - safe_fetch()      outbound HTTP fetch that refuses private/internal addresses (SSRF guard)
 - is_http_url()     http(s) URL check for stored links
 - parse_uuid()      UUID path params
@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import logging
+import os
 import socket
 import uuid
 from typing import Optional
@@ -58,17 +59,83 @@ def parse_uuid(value) -> Optional[str]:
         return None
 
 
+# Cloudflare's published edge ranges (https://www.cloudflare.com/ips-v4 and /ips-v6, fetched 2026-12-03).
+# CF-Connecting-IP is only believed when the request really arrived from one of these. Override the whole
+# list with TRUSTED_PROXY_CIDRS (comma-separated CIDRs) if Cloudflare publishes new ranges or another
+# trusted proxy sits in front of the app.
+CLOUDFLARE_CIDRS = (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+    "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+    "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32",
+    "2a06:98c0::/29", "2c0f:f248::/32",
+)
+
+_trusted_cache: tuple[str, tuple] = ("\0", ())
+
+
+def trusted_proxy_networks() -> tuple:
+    """Parsed TRUSTED_PROXY_CIDRS (read at call time, cached per value), else the Cloudflare list."""
+    global _trusted_cache
+    raw = os.getenv("TRUSTED_PROXY_CIDRS") or ""
+    if _trusted_cache[0] == raw:
+        return _trusted_cache[1]
+    cidrs = [c.strip() for c in raw.split(",") if c.strip()] or list(CLOUDFLARE_CIDRS)
+    nets = []
+    for c in cidrs:
+        try:
+            nets.append(ipaddress.ip_network(c, strict=False))
+        except ValueError:
+            log.warning("TRUSTED_PROXY_CIDRS: ignoring invalid entry %r", c)
+    _trusted_cache = (raw, tuple(nets))
+    return _trusted_cache[1]
+
+
+def _parse_ip(value) -> Optional[ipaddress._BaseAddress]:
+    try:
+        ip = ipaddress.ip_address(str(value or "").strip().split("%")[0])
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def _is_internal(ip) -> bool:
+    return ip is not None and (ip.is_private or ip.is_loopback or ip.is_link_local)
+
+
+def is_trusted_proxy(ip) -> bool:
+    ip = ip if isinstance(ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)) else _parse_ip(ip)
+    return ip is not None and any(ip.version == n.version and ip in n for n in trusted_proxy_networks())
+
+
+def peer_ip(request) -> str:
+    """The address that opened the connection to our hosting edge.
+    - request.client.host is the TCP peer. On Render that is Render's own internal proxy (a private
+      address), which appends the real connecting address as the LAST X-Forwarded-For entry; earlier XFF
+      entries are client-supplied and never used.
+    - A public TCP peer (no internal proxy in between) is used as is."""
+    host = request.client.host if request.client else ""
+    ip = _parse_ip(host)
+    if ip is None or _is_internal(ip):
+        xff = request.headers.get("x-forwarded-for") or ""
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts and _parse_ip(parts[-1]) is not None:
+            return str(_parse_ip(parts[-1]))
+    return str(ip) if ip is not None else (host or "unknown")
+
+
 def client_ip(request) -> str:
-    """Cloudflare puts the real visitor in CF-Connecting-IP. Without Cloudflare, Render's proxy
-    appends the connecting address as the LAST X-Forwarded-For entry (earlier ones are client-supplied)."""
-    cf = (request.headers.get("cf-connecting-ip") or "").strip()
-    if cf:
-        return cf
-    xff = request.headers.get("x-forwarded-for") or ""
-    parts = [p.strip() for p in xff.split(",") if p.strip()]
-    if parts:
-        return parts[-1]
-    return request.client.host if request.client else "unknown"
+    """Caller IP for rate limits and logs. CF-Connecting-IP is trusted ONLY when the connection really came
+    from a Cloudflare edge (peer_ip in CLOUDFLARE_CIDRS / TRUSTED_PROXY_CIDRS). Anyone calling the origin
+    directly with a forged CF-Connecting-IP is keyed by their own address instead."""
+    peer = peer_ip(request)
+    if is_trusted_proxy(peer):
+        cf = _parse_ip(request.headers.get("cf-connecting-ip"))
+        if cf is not None:
+            return str(cf)
+    return peer
 
 
 # ---------------------------------------------------------------------------

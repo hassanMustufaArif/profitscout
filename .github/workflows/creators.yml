@@ -64,7 +64,11 @@ jobs:
           args=(--limit "$IN_LIMIT" --creators-per-product "$IN_PER" --budget "$IN_BUDGET" --out creators_out/run)
           if [ -n "$IN_IDS" ]; then args+=(--product-ids "$IN_IDS"); fi
           if [ "$IN_MODE" = "csv-only" ]; then args+=(--csv-only); else args+=(--write); fi
-          python scripts/fetch_product_creators.py "${args[@]}"
+          python scripts/fetch_product_creators.py "${args[@]}" --deadline-minutes 50
+      # Only product_creators.csv is uploaded, and the script writes it WITHOUT the email column
+      # (ARTIFACT_CSV_COLS): artifacts of a public repo are downloadable by any signed-in GitHub user.
+      # raw.json / seed.json / seed.sql (which hold emails) stay on the runner and are discarded.
+      # The step exits non-zero (and writes nothing to the DB) when the Apify run did not end SUCCEEDED.
       - name: Keep the files for 7 days
         if: always()
         uses: actions/upload-artifact@v4

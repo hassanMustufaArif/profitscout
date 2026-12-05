@@ -12,6 +12,9 @@ Usage
   python scripts/fetch_product_creators.py --product-ids 1729...,1732... --csv-only
   python scripts/fetch_product_creators.py --raw-in raw.json --csv-only   # re-parse a saved run, no Apify call
 
+Exit codes
+  0 ok, 2 the Apify run did not end SUCCEEDED (nothing written to the DB), 3 Apify unreachable / deadline.
+
 Options
   --limit N                   products per run when picking from the DB (default 25)
   --creators-per-product N    creators kept per product (default 10)
@@ -49,6 +52,13 @@ EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-
 
 PRODUCT_CREATOR_COLS = ["product_id", "handle", "followers", "promo_videos", "promo_views", "best_video_url",
                         "best_video_views", "last_posted", "earns_commission", "email", "profile_url"]
+# product_creators.csv is uploaded as a GitHub Actions artifact (creators.yml): never put emails in it.
+# Emails stay in raw.json / seed.json / seed.sql, which are not uploaded.
+ARTIFACT_CSV_COLS = [c for c in PRODUCT_CREATOR_COLS if c not in ("email", "contact_email")]
+
+TERMINAL_OK = "SUCCEEDED"
+DEFAULT_DEADLINE_MINUTES = 50          # below the workflow's 60-minute job timeout
+HTTP_RETRIES = 4
 
 # Columns this job owns on `creators`. Kalodata metrics are deliberately absent.
 CREATOR_FILL_COLS = ("tiktok_handle", "username", "creator_name", "followers", "video_count", "profile_url",
@@ -259,7 +269,7 @@ def write_outputs(folder: str, raw: dict, rows: list[dict], now_iso: str) -> dic
     with open(os.path.join(folder, "raw.json"), "w", encoding="utf-8") as f:
         json.dump(raw, f, ensure_ascii=False, indent=1)
     with open(os.path.join(folder, "product_creators.csv"), "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=PRODUCT_CREATOR_COLS, extrasaction="ignore")
+        w = csv.DictWriter(f, fieldnames=ARTIFACT_CSV_COLS, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
     seed = {"generated_at": now_iso,
@@ -274,23 +284,72 @@ def write_outputs(folder: str, raw: dict, rows: list[dict], now_iso: str) -> dic
 
 
 # ---------------------------------------------------------------- Apify + Supabase (I/O)
-def run_actor(token: str, product_ids: list[str], per_product: int, budget: float, log=print) -> dict:
+class ApifyError(Exception):
+    """Apify could not be reached / answered garbage after every retry, or the deadline passed."""
+
+
+def _request_json(c, method: str, url: str, deadline: float, retries: int = HTTP_RETRIES,
+                  sleep=time.sleep, **kw) -> dict:
+    """One Apify call with retry + exponential backoff on network errors, 429 and 5xx, and on a non-JSON
+    body. 4xx (other than 429) is final. Never sleeps past the overall deadline."""
+    import httpx
+    last = "no attempt"
+    for attempt in range(retries + 1):
+        if time.monotonic() >= deadline:
+            raise ApifyError(f"deadline reached ({last})")
+        try:
+            r = c.request(method, url, **kw)
+            if r.status_code == 429 or r.status_code >= 500:
+                last = f"HTTP {r.status_code}"
+            elif r.status_code >= 400:
+                raise ApifyError(f"HTTP {r.status_code} from {url.split('?')[0]}")
+            else:
+                return r.json()
+        except (httpx.HTTPError, ValueError) as e:
+            last = type(e).__name__
+        if attempt < retries:
+            sleep(min(2 ** attempt * 2, max(0.0, deadline - time.monotonic())))
+    raise ApifyError(f"gave up after {retries + 1} attempts ({last})")
+
+
+def run_actor(token: str, product_ids: list[str], per_product: int, budget: float, log=print,
+              deadline_minutes: float = DEFAULT_DEADLINE_MINUTES, client=None, sleep=time.sleep) -> dict:
+    """Start the actor, poll until it finishes or the overall deadline passes, then read its dataset.
+    The returned run.status is Apify's final status; the caller only writes to the DB on SUCCEEDED.
+    The dataset is read only for SUCCEEDED runs (an ABORTED / TIMED-OUT / FAILED run may be partial)."""
     import httpx
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    with httpx.Client(timeout=120, headers=headers) as c:
-        r = c.post(f"{API}/acts/{ACTOR}/runs", params={"maxTotalChargeUsd": round(budget, 2)},
-                   json=actor_input(product_ids, per_product))
-        if r.status_code >= 400:
-            raise SystemExit(f"Apify refused the run: HTTP {r.status_code}")
-        run = r.json()["data"]
+    deadline = time.monotonic() + deadline_minutes * 60
+    c = client or httpx.Client(timeout=httpx.Timeout(120, connect=20), headers=headers,
+                               transport=httpx.HTTPTransport(retries=2))
+    try:
+        run = _request_json(c, "POST", f"{API}/acts/{ACTOR}/runs", deadline, sleep=sleep,
+                            params={"maxTotalChargeUsd": round(budget, 2)},
+                            json=actor_input(product_ids, per_product))["data"]
         log(f"Apify run {run['id']} started (cap ${budget:.2f})")
         t0 = time.time()
-        while run["status"] in ("READY", "RUNNING"):
-            run = c.get(f"{API}/actor-runs/{run['id']}", params={"waitForFinish": 60}).json()["data"]
+        while run.get("status") in ("READY", "RUNNING"):
+            if time.monotonic() >= deadline:
+                log(f"  deadline of {deadline_minutes:g} min reached; aborting run {run['id']}")
+                try:
+                    c.post(f"{API}/actor-runs/{run['id']}/abort")
+                except Exception:
+                    pass
+                run = dict(run, status="TIMED-OUT")
+                break
+            wait = int(max(1, min(60, deadline - time.monotonic())))
+            run = _request_json(c, "GET", f"{API}/actor-runs/{run['id']}", deadline, sleep=sleep,
+                                params={"waitForFinish": wait})["data"]
             log(f"  {run['status']} after {int(time.time() - t0)}s")
-        items = c.get(f"{API}/datasets/{run['defaultDatasetId']}/items", params={"clean": "true", "format": "json"}).json()
+        items = []
+        if run.get("status") == TERMINAL_OK:
+            items = _request_json(c, "GET", f"{API}/datasets/{run['defaultDatasetId']}/items", deadline,
+                                  sleep=sleep, params={"clean": "true", "format": "json"})
+    finally:
+        if client is None:
+            c.close()
     meta = {k: run.get(k) for k in ("id", "status", "usageTotalUsd", "chargedEventCounts", "startedAt", "finishedAt")}
-    return {"run": meta, "input_product_ids": product_ids, "items": items}
+    return {"run": meta, "input_product_ids": product_ids, "items": items if isinstance(items, list) else []}
 
 
 def sb_client():
@@ -320,27 +379,42 @@ def pick_products(sb, limit: int, stale_days: int) -> list[str]:
     return [i for i in ids if i not in fresh][:limit]
 
 
-def write_db(sb, rows: list[dict], now_iso: str, log=print) -> dict:
-    handles = sorted({r["handle"] for r in rows})
+def _same_keys(rows: list[dict]) -> list[list[dict]]:
+    """Group rows by their key set: one bulk upsert per group never NULLs a column a row didn't send."""
+    groups: dict[tuple, list] = {}
+    for r in rows:
+        groups.setdefault(tuple(sorted(r)), []).append(r)
+    return list(groups.values())
+
+
+def write_db(sb, rows: list[dict], now_iso: str, log=print, chunk: int = 200) -> dict:
+    """Bulk writes. creators: one lookup per 100 handles, then bulk upserts of the fill-nulls records
+    (a new handle gets everything; an existing one only its NULL columns + last_fetched_at, so the
+    upsert updates nothing else). product_creators: bulk upsert per (product, handle)."""
+    first: dict[str, dict] = {}
+    for r in rows:                                  # dict lookup, was next(...) per handle (O(n^2))
+        first.setdefault(r["handle"], r)
+    handles = sorted(first)
     existing: dict[str, dict] = {}
     for i in range(0, len(handles), 100):
         for e in sb.table("creators").select("*").in_("tiktok_handle", handles[i:i + 100]).execute().data or []:
             existing[str(e.get("tiktok_handle"))] = e
-    new_c = upd_c = 0
+    writes, new_c, upd_c = [], 0, 0
     for h in handles:
-        r = next(x for x in rows if x["handle"] == h)
-        rec = merge_fill_nulls(existing.get(h), creator_record(r, now_iso))
+        rec = merge_fill_nulls(existing.get(h), creator_record(first[h], now_iso))
         if h in existing:
-            changes = {k: v for k, v in rec.items() if k != "tiktok_handle"}
-            if changes:
-                sb.table("creators").update(changes).eq("tiktok_handle", h).execute()
-                upd_c += 1
+            if len(rec) <= 1:                       # only the key: nothing to fill
+                continue
+            upd_c += 1
         else:
-            sb.table("creators").upsert(rec, on_conflict="tiktok_handle").execute()
             new_c += 1
+        writes.append(rec)
+    for group in _same_keys(writes):
+        for i in range(0, len(group), chunk):
+            sb.table("creators").upsert(group[i:i + chunk], on_conflict="tiktok_handle").execute()
     pcs = [product_creator_record(r, now_iso) for r in rows]
-    for i in range(0, len(pcs), 200):
-        sb.table("product_creators").upsert(pcs[i:i + 200], on_conflict="tiktok_product_id,tiktok_handle").execute()
+    for i in range(0, len(pcs), chunk):
+        sb.table("product_creators").upsert(pcs[i:i + chunk], on_conflict="tiktok_product_id,tiktok_handle").execute()
     log(f"DB: {new_c} new creators, {upd_c} existing creators filled, {len(pcs)} product_creators rows")
     return {"new_creators": new_c, "updated_creators": upd_c, "product_creators": len(pcs)}
 
@@ -357,6 +431,8 @@ def main(argv=None) -> int:
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--raw-in", default="", help="parse a saved raw.json instead of calling Apify")
     ap.add_argument("--out", default="")
+    ap.add_argument("--deadline-minutes", type=float, default=DEFAULT_DEADLINE_MINUTES,
+                    help="give up (and abort the Apify run) after this many minutes")
     a = ap.parse_args(argv)
     if a.write and a.csv_only:
         ap.error("--write and --csv-only can't be used together")
@@ -385,7 +461,11 @@ def main(argv=None) -> int:
         token = os.getenv("APIFY_TOKEN")
         if not token:
             raise SystemExit("Set APIFY_TOKEN first (Apify Console > Settings > API & Integrations).")
-        raw = run_actor(token, ids, a.creators_per_product, a.budget)
+        try:
+            raw = run_actor(token, ids, a.creators_per_product, a.budget, deadline_minutes=a.deadline_minutes)
+        except ApifyError as e:
+            print(f"Apify failed: {e}. Nothing written.", file=sys.stderr)
+            return 3
 
     wanted = set(ids) if ids else None
     rows = top_per_product(creator_rows(raw.get("items") or [], wanted), a.creators_per_product)
@@ -395,6 +475,11 @@ def main(argv=None) -> int:
           f"{stats['with_email']} rows with email. Not on TikTok Shop: {len(missing)}. Files in {out}")
     if (raw.get("run") or {}).get("usageTotalUsd") is not None:
         print(f"Apify cost: ${raw['run']['usageTotalUsd']}")
+    status = (raw.get("run") or {}).get("status")
+    if not a.raw_in and status != TERMINAL_OK:
+        # ABORTED / TIMED-OUT / FAILED (or our deadline): the dataset may be partial, so never write it.
+        print(f"Apify run ended {status}, not {TERMINAL_OK}: nothing written to the database.", file=sys.stderr)
+        return 2
     if a.write:
         write_db(sb_client(), rows, now_iso)
     return 0

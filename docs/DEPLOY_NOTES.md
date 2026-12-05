@@ -33,7 +33,8 @@ out-of-order protection and "best active subscription" logic are off.
 ## Tests
 
 ```
-pip install -r requirements.txt pytest
-python -m pytest tests -q
+pip install -r requirements.txt -r requirements-dev.txt
+python -m compileall -q . && pytest -q
 ```
+CI runs the same on every push and pull request (`.github/workflows/tests.yml`).
 The tests are offline: Supabase, Lemon Squeezy, OpenAI and DNS are stubbed.

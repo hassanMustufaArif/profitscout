@@ -92,7 +92,7 @@ def refund(user_email: str, product_id: str, platform: str) -> None:
 
 
 class AuthUser:
-    """The signed-in Supabase user behind a request (verified server-side by GoTrue)."""
+    """The signed-in Supabase user behind a request (verified server-side: locally or by GoTrue)."""
 
     __slots__ = ("id", "email", "email_confirmed")
 
@@ -107,30 +107,84 @@ def _confirmed(user) -> bool:
     return bool(getattr(user, "email_confirmed_at", None) or getattr(user, "confirmed_at", None))
 
 
+# Local JWT verification (2026-12-03): every authenticated API call used to make a GoTrue network round-trip
+# (auth.get_user, 100-300 ms). With SUPABASE_JWT_SECRET set (Supabase > Project Settings > API > JWT secret)
+# the token is verified here with PyJWT: HS256 signature, aud == "authenticated", exp (and nbf/iat).
+# Unset secret -> GoTrue as before. A token that fails local verification is treated exactly like a token
+# GoTrue rejects (signed out). A token signed with another algorithm (a project on asymmetric signing keys)
+# cannot be checked with the shared secret, so that one still goes to GoTrue.
+JWT_AUDIENCE = "authenticated"
+_JWT_LEEWAY_SECONDS = 10
+
+
+def _gotrue_user(token: str) -> Optional[AuthUser]:
+    try:
+        user = _supabase.auth.get_user(token).user
+        if user and user.email:
+            return AuthUser(str(user.id), normalize_email(user.email), _confirmed(user))
+    except Exception:
+        pass
+    return None
+
+
+def _claims_confirmed(claims: dict) -> Optional[bool]:
+    """True when the token itself shows a verified email (email_verified in user_metadata, or a non-email
+    provider such as Google); None when it doesn't say (then GoTrue is asked, as before)."""
+    meta = claims.get("user_metadata") or {}
+    if isinstance(meta, dict) and meta.get("email_verified") is True:
+        return True
+    app = claims.get("app_metadata") or {}
+    provider = app.get("provider") if isinstance(app, dict) else None
+    if provider and provider not in ("email", "phone", "anonymous"):
+        return True
+    return None
+
+
+def _local_user(token: str, secret: str):
+    """AuthUser, None (invalid token: signed out), or the string "gotrue" (can't verify locally)."""
+    import jwt  # PyJWT
+
+    try:
+        alg = jwt.get_unverified_header(token).get("alg")
+    except jwt.PyJWTError:
+        return None
+    if alg != "HS256":
+        return "gotrue"
+    try:
+        claims = jwt.decode(token, secret, algorithms=["HS256"], audience=JWT_AUDIENCE,
+                            leeway=_JWT_LEEWAY_SECONDS, options={"require": ["exp", "sub"]})
+    except jwt.PyJWTError:
+        return None
+    if claims.get("role") not in (None, "authenticated") or claims.get("is_anonymous") is True:
+        return None
+    email = normalize_email(claims.get("email"))
+    if not email:
+        return None
+    confirmed = _claims_confirmed(claims)
+    if confirmed is None:
+        # Identity is proven locally; only the confirmation flag needs GoTrue (rare: e.g. an older token).
+        fresh = _gotrue_user(token)
+        confirmed = bool(fresh and fresh.id == str(claims["sub"]) and fresh.email_confirmed)
+    return AuthUser(str(claims["sub"]), email, confirmed)
+
+
 def user_from_request(request) -> Optional[AuthUser]:
-    """Verified user for this request, or None. Cached on request.state so one request makes at
-    most one GoTrue call (the rate limiter, auth checks and handlers all share it)."""
+    """Verified user for this request, or None. Cached on request.state so one request verifies the token
+    at most once (the rate limiter, auth checks and handlers all share it). Verified locally when
+    SUPABASE_JWT_SECRET is set, else by GoTrue."""
     state = getattr(request, "state", None)
     if state is not None and hasattr(state, "auth_user"):
         return state.auth_user
     out = None
     auth = request.headers.get("Authorization") or ""
     if auth.startswith("Bearer ") and len(auth) > 7:
-        try:
-            user = _supabase.auth.get_user(auth[7:]).user
-            if user and user.email:
-                out = AuthUser(str(user.id), normalize_email(user.email), _confirmed(user))
-        except Exception:
-            out = None
+        token = auth[7:]
+        secret = os.getenv("SUPABASE_JWT_SECRET") or ""
+        local = _local_user(token, secret) if secret else "gotrue"
+        out = _gotrue_user(token) if local == "gotrue" else local
     if state is not None:
         state.auth_user = out
     return out
-
-
-def email_from_request(request) -> Optional[str]:
-    """Return the signed-in user's email (lowercased) from the Supabase JWT, or None."""
-    u = user_from_request(request)
-    return u.email if u else None
 
 
 def plan_for(user_email: Optional[str]) -> str:

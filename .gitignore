@@ -21,6 +21,8 @@ __pycache__/
 Correction/
 Extras/
 /data/*/
+# product exports (scraped commercial data): never commit
+data/
 Handover*.txt
 sourcing_debug/
 
